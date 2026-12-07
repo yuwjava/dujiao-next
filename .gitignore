@@ -1,16 +1,33 @@
+# IDE 与 Agent 本地目录
 .vscode/
+.idea/
+.claude/
+.agents/
+
+# 本地配置、敏感凭据与运行数据
 config.yml
-.idea
-db
-uploads
-*.db
-*.log
 .env
-.DS_Store
+.env.*
+!.env.example
+*.local
+*.pem
+db/
+uploads/
+logs/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+
+# 构建与测试临时产物
 */node_modules/
 */dist/
-# Added by goreleaser init:
 dist/
+*.test
+*.out
+coverage.*
 
 # Fullstack 构建产物（仅 -tags fullstack 时使用，不进 git 历史）
 internal/web/dist/
@@ -18,3 +35,16 @@ internal/web/dist/
 # CI workflow 跨仓库 checkout 的前端源码（fullstack 构建用，不进 git 历史）
 admin-src/
 user-src/
+
+# 系统与临时文件
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
+*.tmp
+*.temp
+*.bak
+*.orig
+*~
+*.swp
+*.swo
