@@ -108,6 +108,7 @@ cors:
     - Cache-Control
     - X-Requested-With
     - X-CSRF-Token
+    - X-Lab-Token
   allow_credentials: true
   max_age: 600
 

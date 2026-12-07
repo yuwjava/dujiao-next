@@ -152,6 +152,7 @@ func AutoMigrate() error {
 		&MemberLevel{},
 		&MemberLevelPrice{},
 		&Media{},
+		&LabEntitlement{},
 	); err != nil {
 		return err
 	}

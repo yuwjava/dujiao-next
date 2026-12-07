@@ -61,6 +61,7 @@ type Container struct {
 	MemberLevelRepo        repository.MemberLevelRepository
 	MemberLevelPriceRepo   repository.MemberLevelPriceRepository
 	MediaRepo              repository.MediaRepository
+	LabEntitlementRepo     repository.LabEntitlementRepository
 
 	// Services
 	AuthzService              *authz.Service
@@ -107,6 +108,7 @@ type Container struct {
 	MediaService              *service.MediaService
 	OrderRiskControlService   *service.OrderRiskControlService
 	ComplianceService         *service.ComplianceService
+	LabEntitlementService     *service.LabEntitlementService
 
 	// 支付网关 Provider 注册表(P1.2 Phase 1 引入,pilot 阶段仅注册 stripe + paypal)
 	PaymentProviderRegistry *paymentprovider.Registry
@@ -207,6 +209,7 @@ func (c *Container) initRepositories() {
 	c.MemberLevelRepo = repository.NewMemberLevelRepository(db)
 	c.MemberLevelPriceRepo = repository.NewMemberLevelPriceRepository(db)
 	c.MediaRepo = repository.NewMediaRepository(db)
+	c.LabEntitlementRepo = repository.NewLabEntitlementRepository(db)
 }
 
 func (c *Container) initServices() {
@@ -349,4 +352,22 @@ func (c *Container) initServices() {
 	c.MediaService = service.NewMediaService(c.MediaRepo)
 	c.ProductMappingService.SetMediaService(c.MediaService)
 	c.AdProxyService = service.NewAdProxyService()
+	labSecret := c.Config.UserJWT.SecretKey
+	if labSecret == "" {
+		labSecret = c.Config.App.SecretKey
+	}
+	c.LabEntitlementService = service.NewLabEntitlementService(service.LabEntitlementServiceOptions{
+		LabRepo:            c.LabEntitlementRepo,
+		OrderRepo:          c.OrderRepo,
+		FulfillmentRepo:    c.FulfillmentRepo,
+		ProductRepo:        c.ProductRepo,
+		ProductSKURepo:     c.ProductSKURepo,
+		PaymentService:     c.PaymentService,
+		CaptchaService:     c.CaptchaService,
+		SettingService:     c.SettingService,
+		QueueClient:        c.QueueClient,
+		DefaultEmailConfig: c.Config.Email,
+		SigningSecret:      labSecret,
+	})
+	c.PaymentService.SetLabEntitlementService(c.LabEntitlementService)
 }
