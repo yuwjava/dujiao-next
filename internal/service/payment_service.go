@@ -39,6 +39,7 @@ type PaymentService struct {
 	procurementSvc          *ProcurementOrderService
 	downstreamCallbackSvc   *DownstreamCallbackService
 	memberLevelSvc          *MemberLevelService
+	labEntitlementSvc       *LabEntitlementService
 	paymentProviderRegistry *provider.Registry
 }
 
@@ -55,6 +56,11 @@ func (s *PaymentService) SetDownstreamCallbackService(svc *DownstreamCallbackSer
 // SetMemberLevelService 设置会员等级服务
 func (s *PaymentService) SetMemberLevelService(svc *MemberLevelService) {
 	s.memberLevelSvc = svc
+}
+
+// SetLabEntitlementService 设置小备科学实验室权益自动履约服务
+func (s *PaymentService) SetLabEntitlementService(svc *LabEntitlementService) {
+	s.labEntitlementSvc = svc
 }
 
 // PaymentServiceOptions 支付服务构造参数

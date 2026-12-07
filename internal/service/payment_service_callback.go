@@ -491,6 +491,20 @@ func (s *PaymentService) enqueueOrderPaidAsync(order *models.Order, payment *mod
 	if order == nil {
 		return
 	}
+	// 小备科学实验室会员 SKU（xiaobei_*）支付成功后直接自动签发激活码并完成履约
+	labProvisioned := false
+	if s.labEntitlementSvc != nil {
+		provisioned, err := s.labEntitlementSvc.ProvisionForPaidOrder(order)
+		if err != nil {
+			log.Warnw("lab_entitlement_provision_failed",
+				"order_id", order.ID,
+				"order_no", order.OrderNo,
+				"error", err,
+			)
+		} else {
+			labProvisioned = provisioned
+		}
+	}
 	if s.affiliateSvc != nil {
 		if err := s.affiliateSvc.HandleOrderPaid(order.ID); err != nil {
 			log.Warnw("affiliate_handle_order_paid_failed",
@@ -500,7 +514,7 @@ func (s *PaymentService) enqueueOrderPaidAsync(order *models.Order, payment *mod
 			)
 		}
 	}
-	if s.queueClient != nil && !isOrderFullyAutoFulfill(order) {
+	if s.queueClient != nil && !isOrderFullyAutoFulfill(order) && !labProvisioned {
 		// 完全自动交付的订单会紧接着发送含卡密内容的"已完成"邮件，跳过"已支付"邮件避免重复打扰
 		if _, err := enqueueOrderStatusEmailTaskIfEligible(s.orderRepo, s.queueClient, s.settingService, s.defaultEmailConfig, order.ID, constants.OrderStatusPaid); err != nil {
 			log.Warnw("payment_enqueue_status_email_failed",

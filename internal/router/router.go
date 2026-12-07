@@ -63,6 +63,20 @@ func SetupRouter(cfg *config.Config, c *provider.Container) *gin.Engine {
 		BlockSeconds:  30,
 		MessageKey:    "error.rate_limited",
 	}
+	labRedeemRule := RateLimitRule{
+		Prefix:        fmt.Sprintf("%s:rate:lab_redeem", redisPrefix),
+		WindowSeconds: 60,
+		MaxRequests:   30,
+		BlockSeconds:  60,
+		MessageKey:    "error.rate_limited",
+	}
+	labProgressRule := RateLimitRule{
+		Prefix:        fmt.Sprintf("%s:rate:lab_progress", redisPrefix),
+		WindowSeconds: 60,
+		MaxRequests:   60,
+		BlockSeconds:  30,
+		MessageKey:    "error.rate_limited",
+	}
 
 	// 中间件
 	// RequestIDMiddleware 必须前置于 RecoveryMiddleware:
@@ -100,6 +114,15 @@ func SetupRouter(cfg *config.Config, c *provider.Container) *gin.Engine {
 			public.GET("/member-levels", publicHandler.GetPublicMemberLevels)
 			public.GET("/payment/wechat/oauth2/authorize", publicHandler.WechatOAuthAuthorize)
 			public.GET("/payment/wechat/oauth2/callback", publicHandler.WechatOAuthCallback)
+
+			// 小备科学实验室（学生端 /play/ 会员权益与云同步）
+			labPublic := public.Group("/lab")
+			{
+				labPublic.GET("/config", publicHandler.GetLabConfig)
+				labPublic.POST("/entitlement/redeem", RateLimitMiddleware(redisClient, labRedeemRule, KeyByIP), publicHandler.RedeemLabEntitlement)
+				labPublic.GET("/entitlement/status", publicHandler.GetLabEntitlementStatus)
+				labPublic.PUT("/progress", RateLimitMiddleware(redisClient, labProgressRule, KeyByIP), publicHandler.UpdateLabProgress)
+			}
 		}
 
 		// 游客接口

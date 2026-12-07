@@ -15,6 +15,7 @@ type ProductSKURepository interface {
 	ListByProduct(productID uint, onlyActive bool) ([]models.ProductSKU, error)
 	GetByID(id uint) (*models.ProductSKU, error)
 	GetByProductAndCode(productID uint, skuCode string) (*models.ProductSKU, error)
+	GetActiveByCode(skuCode string) (*models.ProductSKU, error)
 	ListByIDs(ids []uint) ([]models.ProductSKU, error)
 	Create(item *models.ProductSKU) error
 	CreateBatch(items []models.ProductSKU) error
@@ -89,6 +90,24 @@ func (r *GormProductSKURepository) GetByProductAndCode(productID uint, skuCode s
 
 	var item models.ProductSKU
 	if err := r.db.Where("product_id = ? AND sku_code = ?", productID, code).First(&item).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &item, nil
+}
+
+// GetActiveByCode 按 SKU 编码查询当前生效的 SKU（最新创建优先）
+func (r *GormProductSKURepository) GetActiveByCode(skuCode string) (*models.ProductSKU, error) {
+	code := strings.TrimSpace(skuCode)
+	if code == "" {
+		return nil, nil
+	}
+	var item models.ProductSKU
+	if err := r.db.Where("sku_code = ? AND is_active = ?", code, true).
+		Order("id DESC").
+		First(&item).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, nil
 		}
