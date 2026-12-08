@@ -19,6 +19,22 @@ type LabRedeemRequest struct {
 	GuestEmail    string `json:"guest_email"`
 	OrderPassword string `json:"order_password"`
 	DeviceID      string `json:"device_id" binding:"required"`
+	WxOpenID      string `json:"wx_openid"`
+	WxTS          string `json:"wx_ts"`
+	WxSig         string `json:"wx_sig"`
+}
+
+// LabWechatRecoverRequest 微信一键找回会员请求
+type LabWechatRecoverRequest struct {
+	WxOpenID string `json:"wx_openid" binding:"required"`
+	WxTS     string `json:"wx_ts" binding:"required"`
+	WxSig    string `json:"wx_sig" binding:"required"`
+	DeviceID string `json:"device_id" binding:"required"`
+}
+
+// LabResendEmailRequest 按下单邮箱重发激活码请求
+type LabResendEmailRequest struct {
+	Email string `json:"email" binding:"required"`
 }
 
 // LabProgressUpdateRequest 学生进度云同步请求
@@ -26,7 +42,7 @@ type LabProgressUpdateRequest struct {
 	Progress models.JSON `json:"progress" binding:"required"`
 }
 
-// GetLabConfig 获取小备科学实验室冲刺包商品 ID、可用游客支付渠道及验证码开关
+// GetLabConfig 获取小备科学实验室多档套餐配置、可用游客支付渠道及验证码开关
 func (h *Handler) GetLabConfig(c *gin.Context) {
 	if h.LabEntitlementService == nil {
 		shared.RespondErrorWithMsg(c, response.CodeInternal, "实验会员服务未初始化", nil)
@@ -40,7 +56,7 @@ func (h *Handler) GetLabConfig(c *gin.Context) {
 	response.Success(c, cfg)
 }
 
-// RedeemLabEntitlement 凭激活码或已支付游客订单号激活会员并绑定设备
+// RedeemLabEntitlement 凭激活码或已支付游客订单（邮箱 + 订单号，可选密码）激活会员并绑定设备
 func (h *Handler) RedeemLabEntitlement(c *gin.Context) {
 	if h.LabEntitlementService == nil {
 		shared.RespondErrorWithMsg(c, response.CodeInternal, "实验会员服务未初始化", nil)
@@ -58,26 +74,82 @@ func (h *Handler) RedeemLabEntitlement(c *gin.Context) {
 		GuestEmail:    strings.TrimSpace(req.GuestEmail),
 		OrderPassword: strings.TrimSpace(req.OrderPassword),
 		DeviceID:      strings.TrimSpace(req.DeviceID),
+		WxOpenID:      strings.TrimSpace(req.WxOpenID),
+		WxTS:          strings.TrimSpace(req.WxTS),
+		WxSig:         strings.TrimSpace(req.WxSig),
 	})
 	if err != nil {
-		switch {
-		case errors.Is(err, service.ErrLabEntitlementInvalid):
-			shared.RespondErrorWithMsg(c, response.CodeBadRequest, "请填写有效的激活码或订单信息", nil)
-		case errors.Is(err, service.ErrLabEntitlementNotFound):
-			shared.RespondErrorWithMsg(c, response.CodeNotFound, "未找到对应的激活码或订单，请检查是否输入有误", nil)
-		case errors.Is(err, service.ErrLabOrderNotPaid):
-			shared.RespondErrorWithMsg(c, response.CodeBadRequest, "该订单尚未完成支付，请完成付款后再试", nil)
-		case errors.Is(err, service.ErrLabEntitlementExpired):
-			shared.RespondErrorWithMsg(c, response.CodeBadRequest, "该会员激活码已过期", nil)
-		case errors.Is(err, service.ErrLabEntitlementRevoked):
-			shared.RespondErrorWithMsg(c, response.CodeForbidden, "该会员权益已被停用，请联系客服处理", nil)
-		default:
-			shared.RespondErrorWithMsg(c, response.CodeInternal, "会员激活失败，请稍后重试", err)
-		}
+		respondLabEntitlementError(c, err, "会员激活失败，请稍后重试")
 		return
 	}
 
 	response.Success(c, resp)
+}
+
+// RecoverLabByWechat 微信内一键静默找回已绑定的有效会员
+func (h *Handler) RecoverLabByWechat(c *gin.Context) {
+	if h.LabEntitlementService == nil {
+		shared.RespondErrorWithMsg(c, response.CodeInternal, "实验会员服务未初始化", nil)
+		return
+	}
+	var req LabWechatRecoverRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		shared.RespondBindError(c, err)
+		return
+	}
+
+	resp, err := h.LabEntitlementService.RecoverByWechat(
+		strings.TrimSpace(req.WxOpenID),
+		strings.TrimSpace(req.WxTS),
+		strings.TrimSpace(req.WxSig),
+		strings.TrimSpace(req.DeviceID),
+	)
+	if err != nil {
+		if errors.Is(err, service.ErrLabWechatProofInvalid) {
+			shared.RespondErrorWithMsg(c, response.CodeBadRequest, "微信授权已过期，请点击按钮重新静默授权", nil)
+			return
+		}
+		if errors.Is(err, service.ErrLabEntitlementNotFound) {
+			shared.RespondErrorWithMsg(c, response.CodeNotFound, "当前微信号暂未绑定有效会员，请尝试邮箱找回或输入激活码", nil)
+			return
+		}
+		respondLabEntitlementError(c, err, "微信找回失败，请稍后重试")
+		return
+	}
+	response.Success(c, resp)
+}
+
+// ResendLabActivationEmail 按购买邮箱重发名下有效激活码邮件
+func (h *Handler) ResendLabActivationEmail(c *gin.Context) {
+	if h.LabEntitlementService == nil {
+		shared.RespondErrorWithMsg(c, response.CodeInternal, "实验会员服务未初始化", nil)
+		return
+	}
+	var req LabResendEmailRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		shared.RespondBindError(c, err)
+		return
+	}
+
+	count, err := h.LabEntitlementService.ResendEmailByAddress(strings.TrimSpace(req.Email))
+	if err != nil {
+		switch {
+		case errors.Is(err, service.ErrLabEntitlementInvalid):
+			shared.RespondErrorWithMsg(c, response.CodeBadRequest, "请输入正确的下单邮箱地址", nil)
+		case errors.Is(err, service.ErrLabEntitlementNotFound):
+			shared.RespondErrorWithMsg(c, response.CodeNotFound, "未找到该邮箱关联的有效激活码，请核对下单时填写的邮箱", nil)
+		case errors.Is(err, service.ErrLabEmailNotConfigured):
+			shared.RespondErrorWithMsg(c, response.CodeInternal, "站点发信服务未启用，请联系客服协助找回", nil)
+		default:
+			shared.RespondErrorWithMsg(c, response.CodeInternal, "激活码邮件发送失败，请稍后重试或联系客服", err)
+		}
+		return
+	}
+
+	response.Success(c, gin.H{
+		"sent":  true,
+		"count": count,
+	})
 }
 
 // GetLabEntitlementStatus 校验 X-Lab-Token 并返回会员状态与云端进度
@@ -128,4 +200,21 @@ func (h *Handler) UpdateLabProgress(c *gin.Context) {
 	response.Success(c, gin.H{
 		"updated_at": updatedAt,
 	})
+}
+
+func respondLabEntitlementError(c *gin.Context, err error, fallbackMsg string) {
+	switch {
+	case errors.Is(err, service.ErrLabEntitlementInvalid):
+		shared.RespondErrorWithMsg(c, response.CodeBadRequest, "请填写有效的激活码或邮箱与订单号", nil)
+	case errors.Is(err, service.ErrLabEntitlementNotFound):
+		shared.RespondErrorWithMsg(c, response.CodeNotFound, "未找到对应的激活码或已支付订单，请检查是否输入有误", nil)
+	case errors.Is(err, service.ErrLabOrderNotPaid):
+		shared.RespondErrorWithMsg(c, response.CodeBadRequest, "该订单尚未完成支付，请完成付款后再试", nil)
+	case errors.Is(err, service.ErrLabEntitlementExpired):
+		shared.RespondErrorWithMsg(c, response.CodeBadRequest, "该会员激活码已过期", nil)
+	case errors.Is(err, service.ErrLabEntitlementRevoked):
+		shared.RespondErrorWithMsg(c, response.CodeForbidden, "该会员权益已被停用，请联系客服处理", nil)
+	default:
+		shared.RespondErrorWithMsg(c, response.CodeInternal, fallbackMsg, err)
+	}
 }

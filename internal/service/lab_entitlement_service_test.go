@@ -31,6 +31,7 @@ func setupLabEntitlementTestDB(t *testing.T) *gorm.DB {
 		&models.Fulfillment{},
 		&models.Product{},
 		&models.ProductSKU{},
+		&models.Setting{},
 		&models.LabEntitlement{},
 	); err != nil {
 		t.Fatalf("auto migrate failed: %v", err)
@@ -46,6 +47,7 @@ func newTestLabService(db *gorm.DB) *LabEntitlementService {
 		FulfillmentRepo: repository.NewFulfillmentRepository(db),
 		ProductRepo:     repository.NewProductRepository(db),
 		ProductSKURepo:  repository.NewProductSKURepository(db),
+		SettingService:  NewSettingService(repository.NewSettingRepository(db)),
 		SigningSecret:   "test-xiaobei-signing-secret-2026",
 	})
 }
@@ -278,5 +280,135 @@ func TestLabEntitlementPublicConfigResolvesActiveSKU(t *testing.T) {
 	}
 	if !cfgReady.Plan.Available || cfgReady.Plan.ProductID != prod.ID || cfgReady.Plan.SKUID != sku.ID || cfgReady.Plan.Price != "19.90" {
 		t.Fatalf("unexpected resolved plan: %+v", cfgReady.Plan)
+	}
+	if len(cfgReady.Plans) != 1 {
+		t.Fatalf("expected 1 plan when only term SKU exists, got %d", len(cfgReady.Plans))
+	}
+
+	// 再上架全年家庭畅学卡 SKU 后，应同时返回双档价格锚点
+	yearSKU := &models.ProductSKU{
+		ProductID:        prod.ID,
+		SKUCode:          LabPlanSlugYearAll,
+		PriceAmount:      models.NewMoneyFromDecimal(decimal.RequireFromString("49.90")),
+		ManualStockTotal: -1,
+		IsActive:         true,
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}
+	if err := db.Create(yearSKU).Error; err != nil {
+		t.Fatalf("create year sku failed: %v", err)
+	}
+	cfgDual, err := svc.GetPublicConfig()
+	if err != nil {
+		t.Fatalf("get dual public config failed: %v", err)
+	}
+	if len(cfgDual.Plans) != 2 || cfgDual.Plans[0].PlanSlug != LabPlanSlugTerm2026F || cfgDual.Plans[1].PlanSlug != LabPlanSlugYearAll || cfgDual.Plans[1].Price != "49.90" {
+		t.Fatalf("expected dual plans, got %+v", cfgDual.Plans)
+	}
+}
+
+func TestLabEntitlementWechatRecoverAndPasswordlessOrderLookup(t *testing.T) {
+	db := setupLabEntitlementTestDB(t)
+	svc := newTestLabService(db)
+	order := createLabParentChildOrder(t, db, "XB-ORD-WX-001", LabPlanSlugTerm2026F, constants.OrderStatusPaid)
+	if err := db.Model(&models.Order{}).Where("id = ?", order.ID).Update("guest_email", "parent@example.com").Error; err != nil {
+		t.Fatalf("update guest email failed: %v", err)
+	}
+
+	ts, sig := svc.SignWechatOpenIDProof("oMockWechatOpenID_888", time.Now().UTC())
+	if ts == "" || sig == "" {
+		t.Fatalf("expected valid wechat proof")
+	}
+
+	// 1. 仅凭下单邮箱 + 订单号（不传随机密码）即可激活并自动绑定微信 openid
+	redeemed, err := svc.Redeem(LabRedeemInput{
+		OrderNo:    "XB-ORD-WX-001",
+		GuestEmail: "parent@example.com",
+		DeviceID:   "phone-device-a",
+		WxOpenID:   "oMockWechatOpenID_888",
+		WxTS:       ts,
+		WxSig:      sig,
+	})
+	if err != nil || !redeemed.Active || redeemed.Code == "" {
+		t.Fatalf("passwordless redeem failed: resp=%+v err=%v", redeemed, err)
+	}
+
+	// 2. 伪造签名的微信找回必须拒绝
+	if _, err := svc.RecoverByWechat("oMockWechatOpenID_888", ts, "forged-sig", "phone-device-b"); !errors.Is(err, ErrLabWechatProofInvalid) {
+		t.Fatalf("expected ErrLabWechatProofInvalid, got %v", err)
+	}
+
+	// 3. 合法签名换新手机微信一键找回成功
+	recovered, err := svc.RecoverByWechat("oMockWechatOpenID_888", ts, sig, "phone-device-b")
+	if err != nil || !recovered.Active || recovered.Code != redeemed.Code {
+		t.Fatalf("wechat recover failed: resp=%+v err=%v", recovered, err)
+	}
+}
+
+func TestLabEntitlementAdminManualGrantPermanentUpdateAndPlanRules(t *testing.T) {
+	db := setupLabEntitlementTestDB(t)
+	svc := newTestLabService(db)
+
+	// 1. 后台手动签发永久有效激活码（无订单）
+	granted, err := svc.AdminManualGrant(AdminManualGrantLabInput{
+		PlanSlug:     LabPlanSlugYearAll,
+		Email:        "vip-parent@example.com",
+		ValidityMode: LabValidityModePermanent,
+		MaxDevices:   5,
+		Note:         "教研种子用户赠课",
+	})
+	if err != nil || !granted.IsPermanent || granted.OrderID != nil || granted.Source != models.LabEntitlementSourceManual {
+		t.Fatalf("admin manual grant failed: item=%+v err=%v", granted, err)
+	}
+
+	// 永久有效码可正常激活与读取状态
+	redeemed, err := svc.Redeem(LabRedeemInput{Code: granted.Code, DeviceID: "ipad-device-001"})
+	if err != nil || !redeemed.Active || !redeemed.Permanent || redeemed.ExpiresAt != "" {
+		t.Fatalf("permanent redeem failed: resp=%+v err=%v", redeemed, err)
+	}
+	st, err := svc.GetStatus(redeemed.LabToken)
+	if err != nil || !st.Active || !st.Permanent {
+		t.Fatalf("permanent status failed: st=%+v err=%v", st, err)
+	}
+
+	// 2. 清空已绑定设备后，旧设备 token 立即失效
+	if err := svc.AdminUnbindDevices(granted.ID); err != nil {
+		t.Fatalf("unbind devices failed: %v", err)
+	}
+	stAfterUnbind, _ := svc.GetStatus(redeemed.LabToken)
+	if stAfterUnbind.Active {
+		t.Fatalf("expected token inactive after admin unbind")
+	}
+
+	// 3. 单码修改为固定日期 + 延期 30 天 + 停用
+	expDate := "2028-06-30"
+	updated, err := svc.AdminUpdateEntitlement(granted.ID, AdminUpdateLabEntitlementInput{
+		ExpiresAt: &expDate,
+	})
+	if err != nil || updated.IsPermanent || !strings.HasPrefix(updated.ExpiresAt, "2028-06-30") {
+		t.Fatalf("update fixed date failed: item=%+v err=%v", updated, err)
+	}
+	extend := 30
+	extended, err := svc.AdminUpdateEntitlement(granted.ID, AdminUpdateLabEntitlementInput{
+		ExtendDays: &extend,
+	})
+	if err != nil || !strings.HasPrefix(extended.ExpiresAt, "2028-07-30") {
+		t.Fatalf("extend 30 days failed: item=%+v err=%v", extended, err)
+	}
+
+	// 4. 动态保存与读取多 SKU 套餐规则
+	savedRules, err := svc.AdminSavePlanRules([]LabPlanRule{
+		{
+			SKUCode:      "xiaobei_g4_u1",
+			Title:        "四年级上册同步实验包",
+			ValidityMode: LabValidityModePermanent,
+			MaxDevices:   3,
+			Scope:        models.JSON{"all_lessons": false, "grade_terms": []string{"四年级上册"}},
+			Enabled:      true,
+			SortOrder:    10,
+		},
+	})
+	if err != nil || len(savedRules) != 1 || savedRules[0].SKUCode != "xiaobei_g4_u1" || savedRules[0].ValidityMode != LabValidityModePermanent {
+		t.Fatalf("save plan rules failed: rules=%+v err=%v", savedRules, err)
 	}
 }

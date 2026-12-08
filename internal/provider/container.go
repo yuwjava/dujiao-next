@@ -373,6 +373,7 @@ func (c *Container) initServices() {
 		PaymentService:     c.PaymentService,
 		CaptchaService:     c.CaptchaService,
 		SettingService:     c.SettingService,
+		EmailService:       c.EmailService,
 		QueueClient:        c.QueueClient,
 		DefaultEmailConfig: c.Config.Email,
 		SigningSecret:      labSecret,

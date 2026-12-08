@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net/mail"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -26,11 +28,19 @@ import (
 const (
 	LabSKUCodePrefix        = "xiaobei_"
 	LabPlanSlugTerm2026F    = "xiaobei_term_2026f"
+	LabPlanSlugYearAll      = "xiaobei_year_all"
 	LabDefaultMaxDevices    = 3
 	LabProgressMaxBytes     = 16 * 1024
 	LabPlayBaseURL          = "https://beikevip.site/play/"
 	LabGuestSyntheticDomain = "@guest.beikevip.site"
-	labCodeAlphabet         = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+	SettingKeyLabPlanRules  = "lab_plan_rules"
+
+	LabValidityModePermanent    = "permanent"
+	LabValidityModeFixedDate    = "fixed_date"
+	LabValidityModeDurationDays = "duration_days"
+
+	labCodeAlphabet          = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+	labWechatProofTTLSeconds = 1800 // 30 分钟内有效，足以覆盖支付完成回跳与绑定
 )
 
 var (
@@ -40,57 +50,187 @@ var (
 	ErrLabEntitlementRevoked  = errors.New("lab entitlement revoked")
 	ErrLabOrderNotPaid        = errors.New("lab order not paid")
 	ErrLabTokenInvalid        = errors.New("lab token invalid")
+	ErrLabWechatProofInvalid  = errors.New("lab wechat proof invalid")
+	ErrLabEmailNotConfigured  = errors.New("lab email service not configured")
 	ErrLabProgressTooLarge    = errors.New("lab progress payload too large")
 	ErrLabProgressInvalid     = errors.New("lab progress payload invalid")
 )
 
-// LabPlanSpec 实验室会员套餐规格
-type LabPlanSpec struct {
-	PlanSlug     string
-	Title        string
-	ExpiresLabel string
-	MaxDevices   int
-	Scope        models.JSON
-	ResolveExp   func(now time.Time) time.Time
+// LabPlanRule 可配置的实验室 SKU 套餐规则（支持永久 / 固定截止日 / 购买后 N 天与精细化内容范围）
+type LabPlanRule struct {
+	SKUCode        string      `json:"sku_code"`
+	Title          string      `json:"title"`
+	Subtitle       string      `json:"subtitle"`
+	Badge          string      `json:"badge"`
+	OriginalPrice  string      `json:"original_price"`
+	ValidityMode   string      `json:"validity_mode"` // permanent | fixed_date | duration_days
+	FixedExpiresAt string      `json:"fixed_expires_at,omitempty"`
+	DurationDays   int         `json:"duration_days,omitempty"`
+	MaxDevices     int         `json:"max_devices"`
+	Scope          models.JSON `json:"scope"`
+	Highlights     []string    `json:"highlights,omitempty"`
+	Enabled        bool        `json:"enabled"`
+	SortOrder      int         `json:"sort_order"`
 }
 
-func resolveLabPlanSpec(skuCode string) (LabPlanSpec, bool) {
-	code := strings.ToLower(strings.TrimSpace(skuCode))
-	if !strings.HasPrefix(code, LabSKUCodePrefix) {
-		return LabPlanSpec{}, false
-	}
-	cst := time.FixedZone("CST", 8*3600)
-	switch code {
-	case LabPlanSlugTerm2026F:
-		return LabPlanSpec{
-			PlanSlug:     LabPlanSlugTerm2026F,
-			Title:        "小备期末实验冲刺包",
-			ExpiresLabel: "有效期至 2027-02-28",
-			MaxDevices:   LabDefaultMaxDevices,
+func defaultLabPlanRules() []LabPlanRule {
+	return []LabPlanRule{
+		{
+			SKUCode:        LabPlanSlugTerm2026F,
+			Title:          "本学期上册必考实验冲刺包",
+			Subtitle:       "覆盖期末压轴对比实验 · 家庭 3 台设备共享",
+			Badge:          "期末主力推荐",
+			OriginalPrice:  "39.90",
+			ValidityMode:   LabValidityModeFixedDate,
+			FixedExpiresAt: "2027-02-28",
+			MaxDevices:     3,
 			Scope: models.JSON{
 				"all_lessons": true,
+				"grade_terms": []string{},
+				"lesson_ids":  []string{},
+				"features":    []string{"preview", "review", "quiz", "mock_exam", "pdf_pack"},
 				"pdf_pack":    true,
 			},
-			ResolveExp: func(_ time.Time) time.Time {
-				return time.Date(2027, 2, 28, 23, 59, 59, 0, cst).UTC()
+			Highlights: []string{
+				"解锁上册全部必考实验课与 24 道高频变形真题",
+				"逐题错因避坑解析 + 考前 3 句话速记口诀",
+				"小备全套装扮勋章 + 换手机云端同步与微信找回",
 			},
-		}, true
+			Enabled:   true,
+			SortOrder: 10,
+		},
+		{
+			SKUCode:       LabPlanSlugYearAll,
+			Title:         "全年上下册 + 跨年级家庭畅学卡",
+			Subtitle:      "365 天畅学 3~6 年级上下册新课 · 5 台设备",
+			Badge:         "寒假预习 / 二宝超值",
+			OriginalPrice: "128.00",
+			ValidityMode:  LabValidityModeDurationDays,
+			DurationDays:  365,
+			MaxDevices:    5,
+			Scope: models.JSON{
+				"all_lessons": true,
+				"grade_terms": []string{},
+				"lesson_ids":  []string{},
+				"features":    []string{"preview", "review", "quiz", "mock_exam", "pdf_pack"},
+				"pdf_pack":    true,
+			},
+			Highlights: []string{
+				"全年畅学 3~6 年级上下册全部同步实验（含寒假下册新课）",
+				"同步预习 / 期末仿真模拟考 / 错题本与可打印通关手卡",
+				"最多 5 台家庭设备共享，大宝二宝一起用更划算",
+			},
+			Enabled:   true,
+			SortOrder: 20,
+		},
+	}
+}
+
+func normalizeLabPlanRule(raw LabPlanRule) LabPlanRule {
+	rule := raw
+	rule.SKUCode = strings.ToLower(strings.TrimSpace(rule.SKUCode))
+	rule.Title = strings.TrimSpace(rule.Title)
+	if rule.Title == "" {
+		rule.Title = "小备科学实验室会员"
+	}
+	rule.Subtitle = strings.TrimSpace(rule.Subtitle)
+	rule.Badge = strings.TrimSpace(rule.Badge)
+	rule.OriginalPrice = strings.TrimSpace(rule.OriginalPrice)
+	if rule.MaxDevices <= 0 {
+		rule.MaxDevices = LabDefaultMaxDevices
+	}
+	if rule.MaxDevices > 20 {
+		rule.MaxDevices = 20
+	}
+	mode := strings.ToLower(strings.TrimSpace(rule.ValidityMode))
+	switch mode {
+	case LabValidityModePermanent:
+		rule.ValidityMode = LabValidityModePermanent
+		rule.FixedExpiresAt = ""
+		rule.DurationDays = 0
+	case LabValidityModeFixedDate:
+		rule.ValidityMode = LabValidityModeFixedDate
+		rule.FixedExpiresAt = strings.TrimSpace(rule.FixedExpiresAt)
+		if rule.FixedExpiresAt == "" {
+			rule.FixedExpiresAt = "2027-02-28"
+		}
+		rule.DurationDays = 0
 	default:
-		// 未来新增 xiaobei_* 套餐默认按 365 天兜底，不阻断签发
-		return LabPlanSpec{
-			PlanSlug:     code,
-			Title:        "小备科学实验室会员",
-			ExpiresLabel: "365 天有效",
-			MaxDevices:   LabDefaultMaxDevices,
-			Scope: models.JSON{
-				"all_lessons": true,
-				"pdf_pack":    true,
-			},
-			ResolveExp: func(now time.Time) time.Time {
-				return now.UTC().AddDate(1, 0, 0)
-			},
-		}, true
+		rule.ValidityMode = LabValidityModeDurationDays
+		rule.FixedExpiresAt = ""
+		if rule.DurationDays <= 0 {
+			rule.DurationDays = 365
+		}
 	}
+	if len(rule.Scope) == 0 {
+		rule.Scope = models.JSON{
+			"all_lessons": true,
+			"grade_terms": []string{},
+			"lesson_ids":  []string{},
+			"features":    []string{"preview", "review", "quiz", "mock_exam", "pdf_pack"},
+			"pdf_pack":    true,
+		}
+	} else {
+		rule.Scope = cloneJSON(rule.Scope)
+	}
+	return rule
+}
+
+func (r LabPlanRule) expiresLabel() string {
+	switch r.ValidityMode {
+	case LabValidityModePermanent:
+		return "永久有效（不限期限）"
+	case LabValidityModeFixedDate:
+		if r.FixedExpiresAt != "" {
+			return "有效期至 " + r.FixedExpiresAt
+		}
+		return "本学期有效"
+	default:
+		days := r.DurationDays
+		if days <= 0 {
+			days = 365
+		}
+		return fmt.Sprintf("购买起 %d 天有效", days)
+	}
+}
+
+func (r LabPlanRule) resolveExpiresAt(now time.Time) *time.Time {
+	cst := time.FixedZone("CST", 8*3600)
+	switch r.ValidityMode {
+	case LabValidityModePermanent:
+		return nil
+	case LabValidityModeFixedDate:
+		parsed, err := parseLabDateEndOfDayCST(r.FixedExpiresAt, cst)
+		if err != nil {
+			fallback := time.Date(2027, 2, 28, 23, 59, 59, 0, cst).UTC()
+			return &fallback
+		}
+		return &parsed
+	default:
+		days := r.DurationDays
+		if days <= 0 {
+			days = 365
+		}
+		t := now.UTC().AddDate(0, 0, days)
+		return &t
+	}
+}
+
+func parseLabDateEndOfDayCST(raw string, cst *time.Location) (time.Time, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return time.Time{}, errors.New("empty date")
+	}
+	if t, err := time.Parse(time.RFC3339, trimmed); err == nil {
+		return t.UTC(), nil
+	}
+	if d, err := time.ParseInLocation("2006-01-02", trimmed, cst); err == nil {
+		return time.Date(d.Year(), d.Month(), d.Day(), 23, 59, 59, 0, cst).UTC(), nil
+	}
+	if d, err := time.ParseInLocation("2006-01-02 15:04:05", trimmed, cst); err == nil {
+		return d.UTC(), nil
+	}
+	return time.Time{}, errors.New("invalid date format")
 }
 
 // LabBoundDevice 已绑定家庭设备记录
@@ -106,25 +246,32 @@ type LabTokenClaims struct {
 	Code          string `json:"code"`
 	DeviceID      string `json:"dev"`
 	PlanSlug      string `json:"plan"`
-	Exp           int64  `json:"exp"`
+	Exp           int64  `json:"exp"` // 0 表示永久有效
 }
 
 // LabPublicPlanDTO 公开套餐配置返回
 type LabPublicPlanDTO struct {
-	PlanSlug     string `json:"plan_slug"`
-	Title        string `json:"title"`
-	ExpiresLabel string `json:"expires_label"`
-	Available    bool   `json:"available"`
-	ProductID    uint   `json:"product_id,omitempty"`
-	SKUID        uint   `json:"sku_id,omitempty"`
-	Price        string `json:"price"`
-	Currency     string `json:"currency"`
-	MaxDevices   int    `json:"max_devices"`
+	PlanSlug      string      `json:"plan_slug"`
+	Title         string      `json:"title"`
+	Subtitle      string      `json:"subtitle,omitempty"`
+	Badge         string      `json:"badge,omitempty"`
+	ExpiresLabel  string      `json:"expires_label"`
+	ValidityMode  string      `json:"validity_mode"`
+	Available     bool        `json:"available"`
+	ProductID     uint        `json:"product_id,omitempty"`
+	SKUID         uint        `json:"sku_id,omitempty"`
+	Price         string      `json:"price"`
+	OriginalPrice string      `json:"original_price,omitempty"`
+	Currency      string      `json:"currency"`
+	MaxDevices    int         `json:"max_devices"`
+	Highlights    []string    `json:"highlights,omitempty"`
+	Scope         models.JSON `json:"scope,omitempty"`
 }
 
-// LabPublicConfigDTO 公开配置返回（套餐 + 游客支付渠道 + 验证码开关）
+// LabPublicConfigDTO 公开配置返回（单/多档套餐 + 游客支付渠道 + 验证码开关）
 type LabPublicConfigDTO struct {
 	Plan            LabPublicPlanDTO         `json:"plan"`
+	Plans           []LabPublicPlanDTO       `json:"plans"`
 	PaymentChannels []map[string]interface{} `json:"payment_channels"`
 	Captcha         interface{}              `json:"captcha,omitempty"`
 }
@@ -136,6 +283,9 @@ type LabRedeemInput struct {
 	GuestEmail    string
 	OrderPassword string
 	DeviceID      string
+	WxOpenID      string
+	WxTS          string
+	WxSig         string
 }
 
 // LabEntitlementResp 权益激活与状态返回
@@ -144,7 +294,8 @@ type LabEntitlementResp struct {
 	LabToken  string      `json:"lab_token,omitempty"`
 	Code      string      `json:"code,omitempty"`
 	PlanSlug  string      `json:"plan_slug,omitempty"`
-	ExpiresAt string      `json:"expires_at,omitempty"`
+	ExpiresAt string      `json:"expires_at,omitempty"` // 空串表示永久有效
+	Permanent bool        `json:"permanent,omitempty"`
 	Scope     models.JSON `json:"scope,omitempty"`
 	PDFURL    string      `json:"pdf_url,omitempty"`
 	Progress  models.JSON `json:"progress,omitempty"`
@@ -160,6 +311,7 @@ type LabEntitlementServiceOptions struct {
 	PaymentService     *PaymentService
 	CaptchaService     *CaptchaService
 	SettingService     *SettingService
+	EmailService       *EmailService
 	QueueClient        *queue.Client
 	DefaultEmailConfig config.EmailConfig
 	SigningSecret      string
@@ -176,6 +328,7 @@ type LabEntitlementService struct {
 	paymentService     *PaymentService
 	captchaService     *CaptchaService
 	settingService     *SettingService
+	emailService       *EmailService
 	queueClient        *queue.Client
 	defaultEmailConfig config.EmailConfig
 	signingSecret      string
@@ -193,6 +346,7 @@ func NewLabEntitlementService(opts LabEntitlementServiceOptions) *LabEntitlement
 		paymentService:     opts.PaymentService,
 		captchaService:     opts.CaptchaService,
 		settingService:     opts.SettingService,
+		emailService:       opts.EmailService,
 		queueClient:        opts.QueueClient,
 		defaultEmailConfig: opts.DefaultEmailConfig,
 		signingSecret:      strings.TrimSpace(opts.SigningSecret),
@@ -200,73 +354,173 @@ func NewLabEntitlementService(opts LabEntitlementServiceOptions) *LabEntitlement
 	}
 }
 
-// GetPublicConfig 返回首期 ¥19.9 期末冲刺包的动态商品 ID、可用游客支付渠道与验证码配置
+func (s *LabEntitlementService) loadPlanRules() []LabPlanRule {
+	defaults := defaultLabPlanRules()
+	if s == nil || s.settingService == nil {
+		return defaults
+	}
+	raw, err := s.settingService.GetByKey(SettingKeyLabPlanRules)
+	if err != nil || len(raw) == 0 {
+		return defaults
+	}
+	listRaw, ok := raw["rules"]
+	if !ok || listRaw == nil {
+		return defaults
+	}
+	b, err := json.Marshal(listRaw)
+	if err != nil {
+		return defaults
+	}
+	var parsed []LabPlanRule
+	if err := json.Unmarshal(b, &parsed); err != nil || len(parsed) == 0 {
+		return defaults
+	}
+	out := make([]LabPlanRule, 0, len(parsed))
+	for _, item := range parsed {
+		norm := normalizeLabPlanRule(item)
+		if norm.SKUCode == "" {
+			continue
+		}
+		out = append(out, norm)
+	}
+	if len(out) == 0 {
+		return defaults
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].SortOrder < out[j].SortOrder
+	})
+	return out
+}
+
+func (s *LabEntitlementService) resolvePlanRule(skuCode string) (LabPlanRule, bool) {
+	code := strings.ToLower(strings.TrimSpace(skuCode))
+	if !strings.HasPrefix(code, LabSKUCodePrefix) {
+		return LabPlanRule{}, false
+	}
+	for _, rule := range s.loadPlanRules() {
+		if rule.SKUCode == code {
+			return rule, true
+		}
+	}
+	// 兜底：未来新增任意 xiaobei_* SKU 未配置规则时默认 365 天全站有效，避免漏发权益
+	return normalizeLabPlanRule(LabPlanRule{
+		SKUCode:      code,
+		Title:        "小备科学实验室会员",
+		ValidityMode: LabValidityModeDurationDays,
+		DurationDays: 365,
+		MaxDevices:   LabDefaultMaxDevices,
+		Enabled:      true,
+	}), true
+}
+
+// GetPublicConfig 返回实验室已上架套餐（支持双档/多档锚点）、可用游客支付渠道与验证码配置
 func (s *LabEntitlementService) GetPublicConfig() (*LabPublicConfigDTO, error) {
-	spec, _ := resolveLabPlanSpec(LabPlanSlugTerm2026F)
+	rules := s.loadPlanRules()
 	currency := resolveServiceSiteCurrency(s.settingService)
 	if currency == "" {
 		currency = constants.SiteCurrencyDefault
 	}
 
-	plan := LabPublicPlanDTO{
-		PlanSlug:     spec.PlanSlug,
-		Title:        spec.Title,
-		ExpiresLabel: spec.ExpiresLabel,
-		Available:    false,
-		Price:        "19.90",
-		Currency:     currency,
-		MaxDevices:   spec.MaxDevices,
-	}
+	availablePlans := make([]LabPublicPlanDTO, 0, len(rules))
+	channels := make([]map[string]interface{}, 0)
+	seenChannelID := make(map[uint]struct{})
 
-	var matchedProduct *models.Product
-	var matchedSKU *models.ProductSKU
-	if s.productSKURepo != nil && s.productRepo != nil {
-		sku, err := s.productSKURepo.GetActiveByCode(LabPlanSlugTerm2026F)
+	for _, rule := range rules {
+		if !rule.Enabled || !strings.HasPrefix(rule.SKUCode, LabSKUCodePrefix) {
+			continue
+		}
+		if s.productSKURepo == nil || s.productRepo == nil {
+			continue
+		}
+		sku, err := s.productSKURepo.GetActiveByCode(rule.SKUCode)
 		if err != nil {
 			return nil, err
 		}
-		if sku != nil && sku.ProductID > 0 {
-			product, err := s.productRepo.GetByID(strconv.FormatUint(uint64(sku.ProductID), 10))
+		if sku == nil || sku.ProductID == 0 {
+			continue
+		}
+		product, err := s.productRepo.GetByID(strconv.FormatUint(uint64(sku.ProductID), 10))
+		if err != nil {
+			return nil, err
+		}
+		if product == nil || !product.IsActive || strings.TrimSpace(product.PurchaseType) == constants.ProductPurchaseMember {
+			continue
+		}
+
+		dto := LabPublicPlanDTO{
+			PlanSlug:      rule.SKUCode,
+			Title:         rule.Title,
+			Subtitle:      rule.Subtitle,
+			Badge:         rule.Badge,
+			ExpiresLabel:  rule.expiresLabel(),
+			ValidityMode:  rule.ValidityMode,
+			Available:     true,
+			ProductID:     product.ID,
+			SKUID:         sku.ID,
+			Price:         sku.PriceAmount.Decimal.StringFixed(2),
+			OriginalPrice: rule.OriginalPrice,
+			Currency:      currency,
+			MaxDevices:    rule.MaxDevices,
+			Highlights:    rule.Highlights,
+			Scope:         cloneJSON(rule.Scope),
+		}
+		availablePlans = append(availablePlans, dto)
+
+		if s.paymentService != nil {
+			targetAmount := sku.PriceAmount
+			rawChannels, err := s.paymentService.GetAvailableChannels(AvailablePaymentChannelFilter{
+				TargetAmount: &targetAmount,
+				User:         nil, // 游客身份
+				PaymentType:  constants.PaymentTypeOrder,
+			})
 			if err != nil {
 				return nil, err
 			}
-			if product != nil && product.IsActive && strings.TrimSpace(product.PurchaseType) != constants.ProductPurchaseMember {
-				matchedProduct = product
-				matchedSKU = sku
-				plan.Available = true
-				plan.ProductID = product.ID
-				plan.SKUID = sku.ID
-				plan.Price = sku.PriceAmount.Decimal.StringFixed(2)
+			allowedIDs := s.paymentService.GetAllowedChannelIDsForOrder([]models.OrderItem{{ProductID: product.ID}})
+			var allowedSet map[uint]struct{}
+			if allowedIDs != nil {
+				allowedSet = make(map[uint]struct{}, len(allowedIDs))
+				for _, id := range allowedIDs {
+					allowedSet[id] = struct{}{}
+				}
+			}
+			for _, ch := range rawChannels {
+				id, ok := ch["id"].(uint)
+				if !ok {
+					continue
+				}
+				if allowedSet != nil {
+					if _, matched := allowedSet[id]; !matched {
+						continue
+					}
+				}
+				if _, dup := seenChannelID[id]; !dup {
+					seenChannelID[id] = struct{}{}
+					channels = append(channels, ch)
+				}
 			}
 		}
 	}
 
-	channels := make([]map[string]interface{}, 0)
-	if s.paymentService != nil && matchedProduct != nil && matchedSKU != nil {
-		targetAmount := matchedSKU.PriceAmount
-		rawChannels, err := s.paymentService.GetAvailableChannels(AvailablePaymentChannelFilter{
-			TargetAmount: &targetAmount,
-			User:         nil, // 游客身份
-			PaymentType:  constants.PaymentTypeOrder,
-		})
-		if err != nil {
-			return nil, err
-		}
-		allowedIDs := s.paymentService.GetAllowedChannelIDsForOrder([]models.OrderItem{{ProductID: matchedProduct.ID}})
-		if allowedIDs != nil {
-			allowedSet := make(map[uint]struct{}, len(allowedIDs))
-			for _, id := range allowedIDs {
-				allowedSet[id] = struct{}{}
-			}
-			for _, ch := range rawChannels {
-				if id, ok := ch["id"].(uint); ok {
-					if _, matched := allowedSet[id]; matched {
-						channels = append(channels, ch)
-					}
-				}
-			}
-		} else {
-			channels = rawChannels
+	var primaryPlan LabPublicPlanDTO
+	if len(availablePlans) > 0 {
+		primaryPlan = availablePlans[0]
+	} else {
+		firstRule := rules[0]
+		primaryPlan = LabPublicPlanDTO{
+			PlanSlug:      firstRule.SKUCode,
+			Title:         firstRule.Title,
+			Subtitle:      firstRule.Subtitle,
+			Badge:         firstRule.Badge,
+			ExpiresLabel:  firstRule.expiresLabel(),
+			ValidityMode:  firstRule.ValidityMode,
+			Available:     false,
+			Price:         "19.90",
+			OriginalPrice: firstRule.OriginalPrice,
+			Currency:      currency,
+			MaxDevices:    firstRule.MaxDevices,
+			Highlights:    firstRule.Highlights,
+			Scope:         cloneJSON(firstRule.Scope),
 		}
 	}
 
@@ -278,10 +532,46 @@ func (s *LabEntitlementService) GetPublicConfig() (*LabPublicConfigDTO, error) {
 	}
 
 	return &LabPublicConfigDTO{
-		Plan:            plan,
+		Plan:            primaryPlan,
+		Plans:           availablePlans,
 		PaymentChannels: channels,
 		Captcha:         captchaSetting,
 	}, nil
+}
+
+// SignWechatOpenIDProof 为微信 OAuth2 回调产出的 openid 生成短期 HMAC 防伪签名
+func (s *LabEntitlementService) SignWechatOpenIDProof(openID string, now time.Time) (string, string) {
+	normalized := strings.TrimSpace(openID)
+	if s == nil || normalized == "" || s.signingSecret == "" {
+		return "", ""
+	}
+	ts := strconv.FormatInt(now.UTC().Unix(), 10)
+	mac := hmac.New(sha256.New, []byte(s.signingSecret))
+	mac.Write([]byte("wx_openid:" + normalized + ":" + ts))
+	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	return ts, sig
+}
+
+// VerifyWechatOpenIDProof 校验微信 OAuth2 回调 openid 的防伪签名（30 分钟内有效）
+func (s *LabEntitlementService) VerifyWechatOpenIDProof(openID, ts, sig string) bool {
+	normalized := strings.TrimSpace(openID)
+	ts = strings.TrimSpace(ts)
+	sig = strings.TrimSpace(sig)
+	if s == nil || normalized == "" || ts == "" || sig == "" || s.signingSecret == "" {
+		return false
+	}
+	unixSec, err := strconv.ParseInt(ts, 10, 64)
+	if err != nil {
+		return false
+	}
+	diff := time.Now().UTC().Unix() - unixSec
+	if diff < -120 || diff > labWechatProofTTLSeconds {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(s.signingSecret))
+	mac.Write([]byte("wx_openid:" + normalized + ":" + ts))
+	expected := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	return hmac.Equal([]byte(sig), []byte(expected))
 }
 
 // ProvisionForPaidOrder 支付成功后识别 xiaobei_* SKU 并幂等生成激活码与自动履约记录
@@ -290,7 +580,6 @@ func (s *LabEntitlementService) ProvisionForPaidOrder(order *models.Order) (bool
 		return false, nil
 	}
 
-	// 确保已加载 Items 与 Children
 	loaded := order
 	if len(loaded.Items) == 0 && len(loaded.Children) == 0 {
 		fetched, err := s.orderRepo.GetByID(order.ID)
@@ -300,14 +589,18 @@ func (s *LabEntitlementService) ProvisionForPaidOrder(order *models.Order) (bool
 		loaded = fetched
 	}
 
-	planSpec, matchedOrderIDs := extractLabSpecFromOrder(loaded)
-	if planSpec == nil {
+	planRule, matchedOrderIDs := s.extractLabRuleFromOrder(loaded)
+	if planRule == nil {
 		return false, nil
 	}
 
 	now := time.Now().UTC()
 	var entitlement *models.LabEntitlement
 	var createdNow bool
+	guestEmail := strings.ToLower(strings.TrimSpace(loaded.GuestEmail))
+	if isSyntheticLabGuestEmail(guestEmail) {
+		guestEmail = ""
+	}
 
 	err := s.labRepo.Transaction(func(tx *gorm.DB) error {
 		labRepoTx := s.labRepo.WithTx(tx)
@@ -319,21 +612,31 @@ func (s *LabEntitlementService) ProvisionForPaidOrder(order *models.Order) (bool
 		}
 		if existing != nil {
 			entitlement = existing
+			if existing.Email == "" && guestEmail != "" {
+				_ = labRepoTx.UpdateFields(existing.ID, map[string]interface{}{
+					"email":      guestEmail,
+					"updated_at": now,
+				})
+				existing.Email = guestEmail
+			}
 		} else {
 			code, err := generateUniqueLabCode(labRepoTx)
 			if err != nil {
 				return err
 			}
+			orderID := loaded.ID
 			entitlement = &models.LabEntitlement{
 				Code:             code,
-				OrderID:          loaded.ID,
+				OrderID:          &orderID,
 				OrderNo:          loaded.OrderNo,
-				PlanSlug:         planSpec.PlanSlug,
-				ScopeJSON:        cloneJSON(planSpec.Scope),
-				ExpiresAt:        planSpec.ResolveExp(now),
-				MaxDevices:       planSpec.MaxDevices,
+				Email:            guestEmail,
+				PlanSlug:         planRule.SKUCode,
+				ScopeJSON:        cloneJSON(planRule.Scope),
+				ExpiresAt:        planRule.resolveExpiresAt(now),
+				MaxDevices:       planRule.MaxDevices,
 				BoundDevicesJSON: models.JSON{"devices": []interface{}{}},
 				ProgressJSON:     models.JSON{},
+				Source:           models.LabEntitlementSourceOrder,
 				Status:           models.LabEntitlementStatusActive,
 				CreatedAt:        now,
 				UpdatedAt:        now,
@@ -344,8 +647,7 @@ func (s *LabEntitlementService) ProvisionForPaidOrder(order *models.Order) (bool
 			createdNow = true
 		}
 
-		// 写入自动履约内容，确保游客查单页/邮件里可随时找回激活码与一键直达链接
-		payload := s.buildFulfillmentPayload(entitlement, *planSpec)
+		payload := s.buildFulfillmentPayload(entitlement, *planRule)
 		if s.fulfillmentRepo != nil {
 			fulfillmentRepoTx := s.fulfillmentRepo.WithTx(tx)
 			for _, targetID := range matchedOrderIDs {
@@ -376,7 +678,6 @@ func (s *LabEntitlementService) ProvisionForPaidOrder(order *models.Order) (bool
 			}
 		}
 
-		// 若所有子订单均已完成（或为单订单），把父订单同步更新为 completed
 		if len(loaded.Children) > 0 {
 			matchedSet := make(map[uint]struct{}, len(matchedOrderIDs))
 			for _, id := range matchedOrderIDs {
@@ -410,7 +711,6 @@ func (s *LabEntitlementService) ProvisionForPaidOrder(order *models.Order) (bool
 		return false, err
 	}
 
-	// 同步内存状态，避免调用方继续向管理员派发“人工待交付”提醒
 	if order != loaded {
 		order.Status = loaded.Status
 		for i := range order.Children {
@@ -422,7 +722,6 @@ func (s *LabEntitlementService) ProvisionForPaidOrder(order *models.Order) (bool
 		}
 	}
 
-	// 仅对真实邮箱发完成通知（跳过手机号合成的 @guest.beikevip.site 占位地址）
 	if createdNow && s.queueClient != nil && !isSyntheticLabGuestEmail(loaded.GuestEmail) {
 		if _, err := enqueueOrderStatusEmailTaskIfEligible(s.orderRepo, s.queueClient, s.settingService, s.defaultEmailConfig, loaded.ID, constants.OrderStatusCompleted); err != nil {
 			logger.Warnw("lab_entitlement_enqueue_email_failed",
@@ -436,7 +735,8 @@ func (s *LabEntitlementService) ProvisionForPaidOrder(order *models.Order) (bool
 	return true, nil
 }
 
-// Redeem 凭激活码或已支付游客订单凭据激活/恢复会员，并签发设备绑定的 lab_token
+// Redeem 凭激活码或已支付游客订单（邮箱 + 订单号，可选密码）激活/恢复会员，并签发设备绑定的 lab_token；
+// 若携带验签通过的微信 openid，自动绑定到 wx_open_id 供后续微信一键找回。
 func (s *LabEntitlementService) Redeem(input LabRedeemInput) (*LabEntitlementResp, error) {
 	if s == nil || s.labRepo == nil {
 		return nil, ErrLabEntitlementInvalid
@@ -464,12 +764,20 @@ func (s *LabEntitlementService) Redeem(input LabRedeemInput) (*LabEntitlementRes
 	case orderNo != "":
 		email := strings.ToLower(strings.TrimSpace(input.GuestEmail))
 		password := strings.TrimSpace(input.OrderPassword)
-		if email == "" || password == "" || s.orderRepo == nil {
+		if email == "" {
 			return nil, ErrLabEntitlementInvalid
 		}
-		order, err := s.orderRepo.GetByOrderNoAndGuest(orderNo, email, password)
-		if err != nil {
-			return nil, err
+		var order *models.Order
+		if password != "" && s.orderRepo != nil {
+			order, err = s.orderRepo.GetByOrderNoAndGuest(orderNo, email, password)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			order, err = s.labRepo.FindOrderByOrderNoAndGuestEmail(orderNo, email)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if order == nil {
 			return nil, ErrLabEntitlementNotFound
@@ -482,7 +790,6 @@ func (s *LabEntitlementService) Redeem(input LabRedeemInput) (*LabEntitlementRes
 			return nil, err
 		}
 		if ent == nil {
-			// 兜底补发（兼容后台手工标记已支付等场景）
 			ok, provErr := s.ProvisionForPaidOrder(order)
 			if provErr != nil {
 				return nil, provErr
@@ -502,11 +809,89 @@ func (s *LabEntitlementService) Redeem(input LabRedeemInput) (*LabEntitlementRes
 		return nil, ErrLabEntitlementInvalid
 	}
 
+	verifiedOpenID := ""
+	if openID := strings.TrimSpace(input.WxOpenID); openID != "" {
+		if s.VerifyWechatOpenIDProof(openID, input.WxTS, input.WxSig) {
+			verifiedOpenID = openID
+		}
+	}
+
+	return s.activateEntitlementForDevice(ent, deviceID, verifiedOpenID)
+}
+
+// RecoverByWechat 凭微信静默授权验签 openid 一键找回该微信号绑定的最新有效会员
+func (s *LabEntitlementService) RecoverByWechat(openID, ts, sig, deviceID string) (*LabEntitlementResp, error) {
+	if s == nil || s.labRepo == nil {
+		return nil, ErrLabEntitlementInvalid
+	}
+	deviceID = strings.TrimSpace(deviceID)
+	if len(deviceID) < 6 || len(deviceID) > 128 {
+		return nil, ErrLabEntitlementInvalid
+	}
+	if !s.VerifyWechatOpenIDProof(openID, ts, sig) {
+		return nil, ErrLabWechatProofInvalid
+	}
+	items, err := s.labRepo.ListActiveByWxOpenID(openID)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	for i := range items {
+		if !isLabEntitlementExpired(&items[i], now) {
+			return s.activateEntitlementForDevice(&items[i], deviceID, "")
+		}
+	}
+	return nil, ErrLabEntitlementNotFound
+}
+
+// ResendEmailByAddress 按购买邮箱重发名下有效激活码邮件
+func (s *LabEntitlementService) ResendEmailByAddress(email string) (int, error) {
+	if s == nil || s.labRepo == nil {
+		return 0, ErrLabEntitlementInvalid
+	}
+	normalized := strings.ToLower(strings.TrimSpace(email))
+	if normalized == "" || isSyntheticLabGuestEmail(normalized) {
+		return 0, ErrLabEntitlementInvalid
+	}
+	if _, err := mail.ParseAddress(normalized); err != nil {
+		return 0, ErrLabEntitlementInvalid
+	}
+
+	// 兼容补齐：先查历史已付款订单中尚未写入 email 或尚未补发权益的记录
+	if orders, err := s.labRepo.ListPaidOrdersByGuestEmail(normalized, 20); err == nil {
+		for i := range orders {
+			ord := &orders[i]
+			_, _ = s.ProvisionForPaidOrder(ord)
+		}
+	}
+
+	items, err := s.labRepo.ListActiveByEmail(normalized)
+	if err != nil {
+		return 0, err
+	}
+	now := time.Now().UTC()
+	active := make([]models.LabEntitlement, 0, len(items))
+	for _, item := range items {
+		if !isLabEntitlementExpired(&item, now) {
+			active = append(active, item)
+		}
+	}
+	if len(active) == 0 {
+		return 0, ErrLabEntitlementNotFound
+	}
+
+	if err := s.sendRecoveryEmail(normalized, active); err != nil {
+		return 0, err
+	}
+	return len(active), nil
+}
+
+func (s *LabEntitlementService) activateEntitlementForDevice(ent *models.LabEntitlement, deviceID, bindWxOpenID string) (*LabEntitlementResp, error) {
 	now := time.Now().UTC()
 	if strings.ToLower(strings.TrimSpace(ent.Status)) != models.LabEntitlementStatusActive {
 		return nil, ErrLabEntitlementRevoked
 	}
-	if !ent.ExpiresAt.After(now) {
+	if isLabEntitlementExpired(ent, now) {
 		return nil, ErrLabEntitlementExpired
 	}
 
@@ -517,19 +902,28 @@ func (s *LabEntitlementService) Redeem(input LabRedeemInput) (*LabEntitlementRes
 	devices := parseBoundDevices(ent.BoundDevicesJSON)
 	devices = upsertBoundDevice(devices, deviceID, maxDevices, now)
 
-	if err := s.labRepo.UpdateFields(ent.ID, map[string]interface{}{
+	updates := map[string]interface{}{
 		"bound_devices_json": encodeBoundDevices(devices),
 		"updated_at":         now,
-	}); err != nil {
+	}
+	if bindWxOpenID != "" && ent.WxOpenID == "" {
+		updates["wx_open_id"] = bindWxOpenID
+		ent.WxOpenID = bindWxOpenID
+	}
+	if err := s.labRepo.UpdateFields(ent.ID, updates); err != nil {
 		return nil, err
 	}
 
+	var expUnix int64
+	if ent.ExpiresAt != nil {
+		expUnix = ent.ExpiresAt.UTC().Unix()
+	}
 	token, err := s.signToken(LabTokenClaims{
 		EntitlementID: ent.ID,
 		Code:          ent.Code,
 		DeviceID:      deviceID,
 		PlanSlug:      ent.PlanSlug,
-		Exp:           ent.ExpiresAt.UTC().Unix(),
+		Exp:           expUnix,
 	})
 	if err != nil {
 		return nil, err
@@ -540,7 +934,8 @@ func (s *LabEntitlementService) Redeem(input LabRedeemInput) (*LabEntitlementRes
 		LabToken:  token,
 		Code:      ent.Code,
 		PlanSlug:  ent.PlanSlug,
-		ExpiresAt: ent.ExpiresAt.UTC().Format(time.RFC3339),
+		ExpiresAt: formatLabExpiresAt(ent.ExpiresAt),
+		Permanent: ent.ExpiresAt == nil,
 		Scope:     ent.ScopeJSON,
 		PDFURL:    s.pdfURL,
 		Progress:  ent.ProgressJSON,
@@ -557,7 +952,8 @@ func (s *LabEntitlementService) GetStatus(token string) (*LabEntitlementResp, er
 		Active:    true,
 		Code:      ent.Code,
 		PlanSlug:  ent.PlanSlug,
-		ExpiresAt: ent.ExpiresAt.UTC().Format(time.RFC3339),
+		ExpiresAt: formatLabExpiresAt(ent.ExpiresAt),
+		Permanent: ent.ExpiresAt == nil,
 		Scope:     ent.ScopeJSON,
 		PDFURL:    s.pdfURL,
 		Progress:  ent.ProgressJSON,
@@ -606,7 +1002,7 @@ func (s *LabEntitlementService) authenticateToken(token string) (*models.LabEnti
 	if ent.Code != claims.Code || strings.ToLower(strings.TrimSpace(ent.Status)) != models.LabEntitlementStatusActive {
 		return nil, nil, ErrLabEntitlementRevoked
 	}
-	if !ent.ExpiresAt.After(time.Now().UTC()) {
+	if isLabEntitlementExpired(ent, time.Now().UTC()) {
 		return nil, nil, ErrLabEntitlementExpired
 	}
 	if !hasBoundDevice(parseBoundDevices(ent.BoundDevicesJSON), claims.DeviceID) {
@@ -656,18 +1052,84 @@ func (s *LabEntitlementService) verifyToken(token string) (*LabTokenClaims, erro
 	if claims.EntitlementID == 0 || claims.Code == "" || claims.DeviceID == "" {
 		return nil, ErrLabTokenInvalid
 	}
-	if claims.Exp <= time.Now().UTC().Unix() {
+	if claims.Exp > 0 && claims.Exp <= time.Now().UTC().Unix() {
 		return nil, ErrLabEntitlementExpired
 	}
 	return &claims, nil
 }
 
-func (s *LabEntitlementService) buildFulfillmentPayload(ent *models.LabEntitlement, spec LabPlanSpec) string {
+func (s *LabEntitlementService) sendRecoveryEmail(toEmail string, items []models.LabEntitlement) error {
+	if len(items) == 0 {
+		return ErrLabEntitlementNotFound
+	}
+	emailSvc := s.resolveActiveEmailService()
+	if emailSvc == nil {
+		return ErrLabEmailNotConfigured
+	}
+	cst := time.FixedZone("CST", 8*3600)
 	lines := []string{
-		fmt.Sprintf("【%s】已为您自动开通！", spec.Title),
+		"您好！以下是您在「小备科学实验室（备课箱）」名下当前有效的会员激活码：",
+		"",
+	}
+	for idx, ent := range items {
+		rule, ok := s.resolvePlanRule(ent.PlanSlug)
+		title := ent.PlanSlug
+		if ok && rule.Title != "" {
+			title = rule.Title
+		}
+		expText := "永久有效"
+		if ent.ExpiresAt != nil {
+			expText = "有效期至 " + ent.ExpiresAt.In(cst).Format("2006-01-02")
+		}
+		lines = append(lines,
+			fmt.Sprintf("%d. 【%s】", idx+1, title),
+			fmt.Sprintf("   专属激活码：%s", ent.Code),
+			fmt.Sprintf("   有效期：%s（最多支持 %d 台家庭设备）", expText, ent.MaxDevices),
+			fmt.Sprintf("   一键激活链接：%s?code=%s", LabPlayBaseURL, ent.Code),
+			"",
+		)
+	}
+	lines = append(lines,
+		"使用方式：在手机微信或浏览器中直接点击上方「一键激活链接」，或在实验室页面点击「找回已购会员」输入激活码即可恢复全部权益与孩子的小备勋章进度。",
+		"如非本人操作，请忽略此邮件。",
+	)
+	subject := "【小备科学实验室】您的专属会员激活码找回通知"
+	return emailSvc.SendCustomEmail(toEmail, subject, strings.Join(lines, "\n"))
+}
+
+func (s *LabEntitlementService) resolveActiveEmailService() *EmailService {
+	if s == nil {
+		return nil
+	}
+	if s.settingService != nil {
+		if smtpSetting, err := s.settingService.GetSMTPSetting(s.defaultEmailConfig); err == nil {
+			if !smtpSetting.Enabled {
+				return nil
+			}
+			cfg := SMTPSettingToConfig(smtpSetting)
+			return NewEmailService(&cfg)
+		}
+	}
+	if s.emailService != nil {
+		return s.emailService
+	}
+	if s.defaultEmailConfig.Enabled {
+		cfg := s.defaultEmailConfig
+		return NewEmailService(&cfg)
+	}
+	return nil
+}
+
+func (s *LabEntitlementService) buildFulfillmentPayload(ent *models.LabEntitlement, rule LabPlanRule) string {
+	expText := "永久有效"
+	if ent.ExpiresAt != nil {
+		expText = ent.ExpiresAt.In(time.FixedZone("CST", 8*3600)).Format("2006-01-02")
+	}
+	lines := []string{
+		fmt.Sprintf("【%s】已为您自动开通！", rule.Title),
 		fmt.Sprintf("专属激活码：%s", ent.Code),
 		fmt.Sprintf("一键解锁链接：%s?code=%s", LabPlayBaseURL, ent.Code),
-		fmt.Sprintf("有效期至：%s（最多支持 %d 台家庭设备共享）", ent.ExpiresAt.In(time.FixedZone("CST", 8*3600)).Format("2006-01-02"), ent.MaxDevices),
+		fmt.Sprintf("有效期：%s（最多支持 %d 台家庭设备共享）", expText, ent.MaxDevices),
 	}
 	if s.pdfURL != "" {
 		lines = append(lines, fmt.Sprintf("期末实验高频考点 PDF：%s", s.pdfURL))
@@ -675,20 +1137,20 @@ func (s *LabEntitlementService) buildFulfillmentPayload(ent *models.LabEntitleme
 	return strings.Join(lines, "\n")
 }
 
-func extractLabSpecFromOrder(order *models.Order) (*LabPlanSpec, []uint) {
+func (s *LabEntitlementService) extractLabRuleFromOrder(order *models.Order) (*LabPlanRule, []uint) {
 	if order == nil {
 		return nil, nil
 	}
-	var matchedSpec *LabPlanSpec
+	var matchedRule *LabPlanRule
 	var matchedIDs []uint
 
 	checkItems := func(targetOrderID uint, items []models.OrderItem) {
 		for _, item := range items {
 			code := extractSKUCodeFromItem(item)
-			if spec, ok := resolveLabPlanSpec(code); ok {
-				if matchedSpec == nil {
-					sCopy := spec
-					matchedSpec = &sCopy
+			if rule, ok := s.resolvePlanRule(code); ok {
+				if matchedRule == nil {
+					rCopy := rule
+					matchedRule = &rCopy
 				}
 				matchedIDs = append(matchedIDs, targetOrderID)
 				return
@@ -703,7 +1165,21 @@ func extractLabSpecFromOrder(order *models.Order) (*LabPlanSpec, []uint) {
 	} else {
 		checkItems(order.ID, order.Items)
 	}
-	return matchedSpec, matchedIDs
+	return matchedRule, matchedIDs
+}
+
+func isLabEntitlementExpired(ent *models.LabEntitlement, now time.Time) bool {
+	if ent == nil || ent.ExpiresAt == nil {
+		return false
+	}
+	return !ent.ExpiresAt.After(now)
+}
+
+func formatLabExpiresAt(exp *time.Time) string {
+	if exp == nil {
+		return ""
+	}
+	return exp.UTC().Format(time.RFC3339)
 }
 
 func extractSKUCodeFromItem(item models.OrderItem) string {

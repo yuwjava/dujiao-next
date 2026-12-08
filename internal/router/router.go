@@ -77,6 +77,13 @@ func SetupRouter(cfg *config.Config, c *provider.Container) *gin.Engine {
 		BlockSeconds:  30,
 		MessageKey:    "error.rate_limited",
 	}
+	labResendRule := RateLimitRule{
+		Prefix:        fmt.Sprintf("%s:rate:lab_resend", redisPrefix),
+		WindowSeconds: 60,
+		MaxRequests:   5,
+		BlockSeconds:  60,
+		MessageKey:    "error.rate_limited",
+	}
 
 	// 中间件
 	// RequestIDMiddleware 必须前置于 RecoveryMiddleware:
@@ -120,6 +127,8 @@ func SetupRouter(cfg *config.Config, c *provider.Container) *gin.Engine {
 			{
 				labPublic.GET("/config", publicHandler.GetLabConfig)
 				labPublic.POST("/entitlement/redeem", RateLimitMiddleware(redisClient, labRedeemRule, KeyByIP), publicHandler.RedeemLabEntitlement)
+				labPublic.POST("/entitlement/recover-wechat", RateLimitMiddleware(redisClient, labRedeemRule, KeyByIP), publicHandler.RecoverLabByWechat)
+				labPublic.POST("/entitlement/resend-email", RateLimitMiddleware(redisClient, labResendRule, KeyByIPAndJSONField("email")), publicHandler.ResendLabActivationEmail)
 				labPublic.GET("/entitlement/status", publicHandler.GetLabEntitlementStatus)
 				labPublic.PUT("/progress", RateLimitMiddleware(redisClient, labProgressRule, KeyByIP), publicHandler.UpdateLabProgress)
 			}
@@ -542,6 +551,15 @@ func SetupRouter(cfg *config.Config, c *provider.Container) *gin.Engine {
 				authorized.GET("/settings/telegram-bot", adminHandler.GetTelegramBotConfig)
 				authorized.PUT("/settings/telegram-bot", adminHandler.UpdateTelegramBotConfig)
 				authorized.GET("/settings/telegram-bot/runtime-status", adminHandler.GetTelegramBotRuntimeStatus)
+
+				// 小备科学实验室会员权益与多套餐规则管理
+				authorized.GET("/lab-entitlements", adminHandler.GetLabEntitlements)
+				authorized.POST("/lab-entitlements", adminHandler.CreateLabEntitlement)
+				authorized.PUT("/lab-entitlements/:id", adminHandler.UpdateLabEntitlement)
+				authorized.POST("/lab-entitlements/:id/unbind-devices", adminHandler.UnbindLabEntitlementDevices)
+				authorized.POST("/lab-entitlements/:id/resend-email", adminHandler.ResendLabEntitlementEmail)
+				authorized.GET("/lab-entitlements/plans", adminHandler.GetLabPlanRules)
+				authorized.PUT("/lab-entitlements/plans", adminHandler.UpdateLabPlanRules)
 			}
 		}
 	}

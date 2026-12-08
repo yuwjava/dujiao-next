@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"time"
 
 	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/http/handlers/shared"
@@ -170,6 +171,12 @@ func (h *Handler) WechatOAuthCallback(c *gin.Context) {
 
 	q := redirectURL.Query()
 	q.Set("openid", result.OpenID)
+	if h.LabEntitlementService != nil {
+		if ts, sig := h.LabEntitlementService.SignWechatOpenIDProof(result.OpenID, time.Now().UTC()); ts != "" && sig != "" {
+			q.Set("wx_ts", ts)
+			q.Set("wx_sig", sig)
+		}
+	}
 	redirectURL.RawQuery = q.Encode()
 
 	c.Redirect(http.StatusFound, redirectURL.String())
