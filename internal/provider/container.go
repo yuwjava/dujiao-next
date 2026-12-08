@@ -62,6 +62,7 @@ type Container struct {
 	MemberLevelPriceRepo   repository.MemberLevelPriceRepository
 	MediaRepo              repository.MediaRepository
 	LabEntitlementRepo     repository.LabEntitlementRepository
+	LabClassTaskRepo       repository.LabClassTaskRepository
 
 	// Services
 	AuthzService              *authz.Service
@@ -110,6 +111,7 @@ type Container struct {
 	OrderRiskControlService   *service.OrderRiskControlService
 	ComplianceService         *service.ComplianceService
 	LabEntitlementService     *service.LabEntitlementService
+	LabClassTaskService       *service.LabClassTaskService
 
 	// 支付网关 Provider 注册表(P1.2 Phase 1 引入,pilot 阶段仅注册 stripe + paypal)
 	PaymentProviderRegistry *paymentprovider.Registry
@@ -210,6 +212,7 @@ func (c *Container) initRepositories() {
 	c.MemberLevelPriceRepo = repository.NewMemberLevelPriceRepository(db)
 	c.MediaRepo = repository.NewMediaRepository(db)
 	c.LabEntitlementRepo = repository.NewLabEntitlementRepository(db)
+	c.LabClassTaskRepo = repository.NewLabClassTaskRepository(db)
 }
 
 func (c *Container) initServices() {
@@ -379,4 +382,5 @@ func (c *Container) initServices() {
 		SigningSecret:      labSecret,
 	})
 	c.PaymentService.SetLabEntitlementService(c.LabEntitlementService)
+	c.LabClassTaskService = service.NewLabClassTaskService(c.LabClassTaskRepo)
 }

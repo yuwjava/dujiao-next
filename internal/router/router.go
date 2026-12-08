@@ -84,6 +84,20 @@ func SetupRouter(cfg *config.Config, c *provider.Container) *gin.Engine {
 		BlockSeconds:  60,
 		MessageKey:    "error.rate_limited",
 	}
+	labTaskCreateRule := RateLimitRule{
+		Prefix:        fmt.Sprintf("%s:rate:lab_task_create", redisPrefix),
+		WindowSeconds: 60,
+		MaxRequests:   20,
+		BlockSeconds:  60,
+		MessageKey:    "error.rate_limited",
+	}
+	labTaskSubmitRule := RateLimitRule{
+		Prefix:        fmt.Sprintf("%s:rate:lab_task_submit", redisPrefix),
+		WindowSeconds: 60,
+		MaxRequests:   60,
+		BlockSeconds:  30,
+		MessageKey:    "error.rate_limited",
+	}
 
 	// 中间件
 	// RequestIDMiddleware 必须前置于 RecoveryMiddleware:
@@ -131,6 +145,11 @@ func SetupRouter(cfg *config.Config, c *provider.Container) *gin.Engine {
 				labPublic.POST("/entitlement/resend-email", RateLimitMiddleware(redisClient, labResendRule, KeyByIPAndJSONField("email")), publicHandler.ResendLabActivationEmail)
 				labPublic.GET("/entitlement/status", publicHandler.GetLabEntitlementStatus)
 				labPublic.PUT("/progress", RateLimitMiddleware(redisClient, labProgressRule, KeyByIP), publicHandler.UpdateLabProgress)
+				// 72h 教师合规班级任务码与匿名学号错题热力榜
+				labPublic.POST("/tasks", RateLimitMiddleware(redisClient, labTaskCreateRule, KeyByIP), publicHandler.CreateLabClassTask)
+				labPublic.GET("/tasks/:code", publicHandler.GetLabClassTaskStatus)
+				labPublic.POST("/tasks/:code/submit", RateLimitMiddleware(redisClient, labTaskSubmitRule, KeyByIP), publicHandler.SubmitLabClassTaskResult)
+				labPublic.GET("/tasks/:code/report", publicHandler.GetLabClassTaskReport)
 			}
 		}
 
@@ -560,6 +579,7 @@ func SetupRouter(cfg *config.Config, c *provider.Container) *gin.Engine {
 				authorized.POST("/lab-entitlements/:id/resend-email", adminHandler.ResendLabEntitlementEmail)
 				authorized.GET("/lab-entitlements/plans", adminHandler.GetLabPlanRules)
 				authorized.PUT("/lab-entitlements/plans", adminHandler.UpdateLabPlanRules)
+				authorized.GET("/lab-entitlements/class-tasks", adminHandler.GetLabClassTasks)
 			}
 		}
 	}

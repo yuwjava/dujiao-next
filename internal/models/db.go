@@ -153,6 +153,8 @@ func AutoMigrate() error {
 		&MemberLevelPrice{},
 		&Media{},
 		&LabEntitlement{},
+		&LabClassTask{},
+		&LabClassTaskSubmission{},
 	); err != nil {
 		return err
 	}
