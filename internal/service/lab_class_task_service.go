@@ -1,21 +1,28 @@
 package service
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/csv"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"math/big"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/models"
 	"github.com/dujiao-next/internal/repository"
+
+	"github.com/shopspring/decimal"
 )
 
 const (
@@ -31,14 +38,17 @@ var (
 	ErrLabClassTaskNotFound     = errors.New("lab class task not found")
 	ErrLabClassTaskExpired      = errors.New("lab class task expired")
 	ErrLabClassTaskUnauthorized = errors.New("lab class task unauthorized")
+	ErrLabFeatureDisabled       = errors.New("lab feature disabled")
 
 	labLessonSlugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 )
 
 // LabClassTaskService 小备实验室 72h 班级免费任务码与匿名学号错题统计服务
 type LabClassTaskService struct {
-	repo repository.LabClassTaskRepository
-	now  func() time.Time
+	repo           repository.LabClassTaskRepository
+	settingService *SettingService
+	couponRepo     repository.CouponRepository
+	now            func() time.Time
 }
 
 // NewLabClassTaskService 创建服务实例
@@ -47,6 +57,15 @@ func NewLabClassTaskService(repo repository.LabClassTaskRepository) *LabClassTas
 		repo: repo,
 		now:  func() time.Time { return time.Now().UTC() },
 	}
+}
+
+// SetRewardDeps 注入教师奖励优惠券依赖（设置服务与商城优惠券仓储）
+func (s *LabClassTaskService) SetRewardDeps(settingService *SettingService, couponRepo repository.CouponRepository) {
+	if s == nil {
+		return
+	}
+	s.settingService = settingService
+	s.couponRepo = couponRepo
 }
 
 // CreateLabClassTaskInput 创建 72h 班级任务请求
@@ -129,28 +148,49 @@ type LabClassTaskReportSummary struct {
 	FullScoreCount int     `json:"full_score_count"`
 }
 
+// LabClassTaskRewardProgress 教师奖励发券进度与解锁结果（由后台配置动态驱动）
+type LabClassTaskRewardProgress struct {
+	Enabled       bool   `json:"enabled"`
+	Threshold     int    `json:"threshold"`
+	ValidCount    int    `json:"valid_count"`
+	Remaining     int    `json:"remaining"`
+	Unlocked      bool   `json:"unlocked"`
+	DisplayTitle  string `json:"display_title"`
+	DisplayDesc   string `json:"display_desc"`
+	CouponSummary string `json:"coupon_summary"`
+	CouponCode    string `json:"coupon_code,omitempty"`
+	IssuedAt      string `json:"issued_at,omitempty"`
+	ExpiresAt     string `json:"expires_at,omitempty"`
+	ShopCTAURL    string `json:"shop_cta_url"`
+	DailyCapHit   bool   `json:"daily_cap_hit,omitempty"`
+}
+
 // LabClassTaskReportResp 教师端班级错题热力榜响应
 type LabClassTaskReportResp struct {
-	Task           LabClassTaskPublicStatus   `json:"task"`
-	Summary        LabClassTaskReportSummary  `json:"summary"`
-	CompletedSeats []LabClassTaskSeatItem     `json:"completed_seats"`
-	QuestionStats  []LabClassTaskQuestionStat `json:"question_stats"`
+	Task                     LabClassTaskPublicStatus    `json:"task"`
+	Summary                  LabClassTaskReportSummary   `json:"summary"`
+	CompletedSeats           []LabClassTaskSeatItem      `json:"completed_seats"`
+	QuestionStats            []LabClassTaskQuestionStat  `json:"question_stats"`
+	RewardProgress           *LabClassTaskRewardProgress `json:"reward_progress,omitempty"`
+	TeacherAnnualPassEnabled bool                        `json:"teacher_annual_pass_enabled"`
 }
 
 // AdminLabClassTaskItem 后台只读统计行
 type AdminLabClassTaskItem struct {
-	ID             uint    `json:"id"`
-	TaskCode       string  `json:"task_code"`
-	LessonID       string  `json:"lesson_id"`
-	LessonTitle    string  `json:"lesson_title"`
-	ClassLabel     string  `json:"class_label"`
-	Status         string  `json:"status"`          // active | expired | closed
-	CompletedCount int     `json:"completed_count"` // 已提交学号数
-	TotalAttempts  int     `json:"total_attempts"`  // 累计提交人次
-	AvgAccuracy    float64 `json:"avg_accuracy"`    // 0..100
-	FullScoreCount int     `json:"full_score_count"`
-	ExpiresAt      string  `json:"expires_at"`
-	CreatedAt      string  `json:"created_at"`
+	ID               uint    `json:"id"`
+	TaskCode         string  `json:"task_code"`
+	LessonID         string  `json:"lesson_id"`
+	LessonTitle      string  `json:"lesson_title"`
+	ClassLabel       string  `json:"class_label"`
+	Status           string  `json:"status"`          // active | expired | closed
+	CompletedCount   int     `json:"completed_count"` // 已提交学号数
+	TotalAttempts    int     `json:"total_attempts"`  // 累计提交人次
+	AvgAccuracy      float64 `json:"avg_accuracy"`    // 0..100
+	FullScoreCount   int     `json:"full_score_count"`
+	RewardCouponCode string  `json:"reward_coupon_code,omitempty"`
+	RewardIssuedAt   string  `json:"reward_issued_at,omitempty"`
+	ExpiresAt        string  `json:"expires_at"`
+	CreatedAt        string  `json:"created_at"`
 }
 
 // CreateTask 生成 72h 班级免费任务码
@@ -165,6 +205,13 @@ func (s *LabClassTaskService) CreateTask(in CreateLabClassTaskInput) (*CreateLab
 	lessonTitle := labClassTaskTruncateRunes(strings.TrimSpace(in.LessonTitle), 80)
 	classLabel := labClassTaskTruncateRunes(strings.TrimSpace(in.ClassLabel), 32)
 
+	maxTTLHours := LabClassTaskMaxTTLHours
+	if flags := LoadLabFeatureFlagsFromSetting(s.settingService); flags.TeacherAnnualPassEnabled {
+		annualCfg := LoadLabTeacherAnnualPassConfigFromSetting(s.settingService)
+		if termHours := annualCfg.TermTTLDays * 24; termHours > maxTTLHours {
+			maxTTLHours = termHours
+		}
+	}
 	ttlHours := in.TTLHours
 	if ttlHours <= 0 {
 		ttlHours = LabClassTaskDefaultTTLHours
@@ -172,8 +219,8 @@ func (s *LabClassTaskService) CreateTask(in CreateLabClassTaskInput) (*CreateLab
 	if ttlHours < LabClassTaskMinTTLHours {
 		ttlHours = LabClassTaskMinTTLHours
 	}
-	if ttlHours > LabClassTaskMaxTTLHours {
-		ttlHours = LabClassTaskMaxTTLHours
+	if ttlHours > maxTTLHours {
+		ttlHours = maxTTLHours
 	}
 
 	teacherKey, err := labClassTaskRandomHex(16)
@@ -345,6 +392,9 @@ func (s *LabClassTaskService) SubmitTask(code string, in SubmitLabClassTaskInput
 		return nil, err
 	}
 
+	// 检查是否触发教师达标自动发券（异步非阻断：发券异常不影响学生提交成功）
+	s.tryIssueTeacherReward(task, now)
+
 	return &SubmitLabClassTaskResp{
 		Recorded:     true,
 		TaskCode:     task.TaskCode,
@@ -385,6 +435,9 @@ func (s *LabClassTaskService) GetTaskReport(code string, teacherKey string) (*La
 	active := task.Status == models.LabClassTaskStatusActive && !expired
 
 	summary, seatItems, qStats := aggregateClassTaskSubmissions(subs)
+	rewardProgress := s.buildRewardProgress(task, subs)
+	flags := LoadLabFeatureFlagsFromSetting(s.settingService)
+
 	return &LabClassTaskReportResp{
 		Task: LabClassTaskPublicStatus{
 			Active:         active,
@@ -396,10 +449,71 @@ func (s *LabClassTaskService) GetTaskReport(code string, teacherKey string) (*La
 			ExpiresAt:      task.ExpiresAt.UTC().Format(time.RFC3339),
 			CompletedCount: int64(len(subs)),
 		},
-		Summary:        summary,
-		CompletedSeats: seatItems,
-		QuestionStats:  qStats,
+		Summary:                  summary,
+		CompletedSeats:           seatItems,
+		QuestionStats:            qStats,
+		RewardProgress:           rewardProgress,
+		TeacherAnnualPassEnabled: flags.TeacherAnnualPassEnabled,
 	}, nil
+}
+
+// ExportTaskReportCSV 教师省心年卡能力：导出本班匿名学号学情评价 CSV（受 teacher_annual_pass_enabled 总控开关拦截）
+func (s *LabClassTaskService) ExportTaskReportCSV(code string, teacherKey string) ([]byte, string, error) {
+	if s == nil || s.repo == nil {
+		return nil, "", ErrLabClassTaskInvalid
+	}
+	flags := LoadLabFeatureFlagsFromSetting(s.settingService)
+	if !flags.TeacherAnnualPassEnabled {
+		return nil, "", ErrLabFeatureDisabled
+	}
+	report, err := s.GetTaskReport(code, teacherKey)
+	if err != nil {
+		return nil, "", err
+	}
+
+	var buf bytes.Buffer
+	// 写入 UTF-8 BOM，避免 Excel 中文乱码
+	buf.Write([]byte{0xEF, 0xBB, 0xBF})
+	w := csv.NewWriter(&buf)
+	_ = w.Write([]string{"班级", "课程", "任务码", "学号", "答对题数", "总题数", "正确率", "星级", "提交次数", "错题编号", "最近提交时间"})
+	for _, seat := range report.CompletedSeats {
+		acc := "0.0%"
+		if seat.TotalQuestions > 0 {
+			acc = fmt.Sprintf("%.1f%%", float64(seat.CorrectCount)*100.0/float64(seat.TotalQuestions))
+		}
+		_ = w.Write([]string{
+			sanitizeLabCSVCell(report.Task.ClassLabel),
+			sanitizeLabCSVCell(report.Task.LessonTitle),
+			sanitizeLabCSVCell(report.Task.TaskCode),
+			strconv.Itoa(seat.SeatNo),
+			strconv.Itoa(seat.CorrectCount),
+			strconv.Itoa(seat.TotalQuestions),
+			acc,
+			strconv.Itoa(seat.Stars),
+			strconv.Itoa(seat.AttemptCount),
+			sanitizeLabCSVCell(strings.Join(seat.WrongQIDs, " / ")),
+			seat.SubmittedAt,
+		})
+	}
+	w.Flush()
+	if err := w.Error(); err != nil {
+		return nil, "", err
+	}
+	filename := fmt.Sprintf("beikexiang-class-report-%s.csv", report.Task.TaskCode)
+	return buf.Bytes(), filename, nil
+}
+
+func sanitizeLabCSVCell(v string) string {
+	trimmed := strings.TrimSpace(v)
+	if trimmed == "" {
+		return ""
+	}
+	switch trimmed[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + trimmed
+	default:
+		return trimmed
+	}
 }
 
 // AdminListTasks 管理端只读分页查询班级任务码统计表
@@ -445,22 +559,197 @@ func (s *LabClassTaskService) AdminListTasks(filter repository.LabClassTaskListF
 		if effectiveStatus == models.LabClassTaskStatusActive && !t.ExpiresAt.After(now) {
 			effectiveStatus = "expired"
 		}
+		rewardIssuedAt := ""
+		if t.RewardIssuedAt != nil {
+			rewardIssuedAt = t.RewardIssuedAt.UTC().Format(time.RFC3339)
+		}
 		items = append(items, AdminLabClassTaskItem{
-			ID:             t.ID,
-			TaskCode:       t.TaskCode,
-			LessonID:       t.LessonID,
-			LessonTitle:    t.LessonTitle,
-			ClassLabel:     t.ClassLabel,
-			Status:         effectiveStatus,
-			CompletedCount: summary.CompletedCount,
-			TotalAttempts:  totalAttempts,
-			AvgAccuracy:    summary.AvgAccuracy,
-			FullScoreCount: summary.FullScoreCount,
-			ExpiresAt:      t.ExpiresAt.UTC().Format(time.RFC3339),
-			CreatedAt:      t.CreatedAt.UTC().Format(time.RFC3339),
+			ID:               t.ID,
+			TaskCode:         t.TaskCode,
+			LessonID:         t.LessonID,
+			LessonTitle:      t.LessonTitle,
+			ClassLabel:       t.ClassLabel,
+			Status:           effectiveStatus,
+			CompletedCount:   summary.CompletedCount,
+			TotalAttempts:    totalAttempts,
+			AvgAccuracy:      summary.AvgAccuracy,
+			FullScoreCount:   summary.FullScoreCount,
+			RewardCouponCode: t.RewardCouponCode,
+			RewardIssuedAt:   rewardIssuedAt,
+			ExpiresAt:        t.ExpiresAt.UTC().Format(time.RFC3339),
+			CreatedAt:        t.CreatedAt.UTC().Format(time.RFC3339),
 		})
 	}
 	return items, total, nil
+}
+
+func (s *LabClassTaskService) tryIssueTeacherReward(task *models.LabClassTask, now time.Time) {
+	if s == nil || s.couponRepo == nil || task == nil || strings.TrimSpace(task.RewardCouponCode) != "" {
+		return
+	}
+	flags := LoadLabFeatureFlagsFromSetting(s.settingService)
+	if !flags.TeacherRewardCouponEnabled {
+		return
+	}
+	rule := LoadLabTeacherRewardRuleFromSetting(s.settingService)
+	if !rule.Enabled {
+		return
+	}
+
+	subs, err := s.repo.ListSubmissionsByTaskID(task.ID)
+	if err != nil {
+		return
+	}
+	validCount := countValidRewardSubmissions(subs, rule.MinCorrectRequired)
+	if validCount < rule.Threshold {
+		return
+	}
+
+	if rule.DailyIssueLimit > 0 {
+		dayStart := time.Date(now.UTC().Year(), now.UTC().Month(), now.UTC().Day(), 0, 0, 0, 0, time.UTC)
+		todayCount, countErr := s.repo.CountRewardIssuedSince(dayStart)
+		if countErr != nil || todayCount >= int64(rule.DailyIssueLimit) {
+			return
+		}
+	}
+
+	var couponCode string
+	for i := 0; i < 6; i++ {
+		suffix, genErr := generateTaskCode(8)
+		if genErr != nil {
+			return
+		}
+		cand := "BKTCH-" + suffix
+		existing, findErr := s.couponRepo.GetByCode(cand)
+		if findErr != nil {
+			return
+		}
+		if existing == nil {
+			couponCode = cand
+			break
+		}
+	}
+	if couponCode == "" {
+		return
+	}
+
+	scopeRefJSON := ""
+	if rule.ScopeType == constants.ScopeTypeProduct && len(rule.ScopeRefIDs) > 0 {
+		if b, marshalErr := json.Marshal(rule.ScopeRefIDs); marshalErr == nil {
+			scopeRefJSON = string(b)
+		}
+	}
+	startsAt := now.UTC()
+	endsAt := startsAt.Add(time.Duration(rule.ValidDays) * 24 * time.Hour)
+	coupon := &models.Coupon{
+		Code:         couponCode,
+		Type:         rule.CouponType,
+		Value:        models.NewMoneyFromDecimal(decimal.NewFromFloat(rule.CouponValue).Round(2)),
+		MinAmount:    models.NewMoneyFromDecimal(decimal.NewFromFloat(rule.MinAmount).Round(2)),
+		MaxDiscount:  models.NewMoneyFromDecimal(decimal.NewFromFloat(rule.MaxDiscount).Round(2)),
+		UsageLimit:   1,
+		UsedCount:    0,
+		PerUserLimit: 1,
+		ScopeType:    rule.ScopeType,
+		ScopeRefIDs:  scopeRefJSON,
+		StartsAt:     &startsAt,
+		EndsAt:       &endsAt,
+		IsActive:     true,
+		CreatedAt:    startsAt,
+		UpdatedAt:    startsAt,
+	}
+	if err := s.couponRepo.Create(coupon); err != nil {
+		return
+	}
+
+	summary := FormatLabCouponSummary(rule.CouponType, rule.CouponValue, rule.MinAmount)
+	snapshot := models.JSON{
+		"coupon_type":    rule.CouponType,
+		"coupon_value":   rule.CouponValue,
+		"min_amount":     rule.MinAmount,
+		"max_discount":   rule.MaxDiscount,
+		"valid_days":     rule.ValidDays,
+		"expires_at":     endsAt.Format(time.RFC3339),
+		"coupon_summary": summary,
+		"shop_cta_url":   rule.ShopCTAURL,
+	}
+	claimed, err := s.repo.ClaimRewardCoupon(task.ID, couponCode, startsAt, snapshot)
+	if err != nil || !claimed {
+		// 并发下已被其他请求抢先发券：停用本次多余创建的券
+		coupon.IsActive = false
+		_ = s.couponRepo.Update(coupon)
+	}
+}
+
+func (s *LabClassTaskService) buildRewardProgress(task *models.LabClassTask, subs []models.LabClassTaskSubmission) *LabClassTaskRewardProgress {
+	if s == nil || task == nil {
+		return nil
+	}
+	flags := LoadLabFeatureFlagsFromSetting(s.settingService)
+	rule := LoadLabTeacherRewardRuleFromSetting(s.settingService)
+	alreadyIssued := strings.TrimSpace(task.RewardCouponCode) != ""
+
+	// 未注入发券依赖或规则与开关均未开启且该任务从未发过券：返回 nil，前端不渲染激励卡
+	if s.couponRepo == nil && !alreadyIssued {
+		return nil
+	}
+	if (!flags.TeacherRewardCouponEnabled || !rule.Enabled) && !alreadyIssued {
+		return nil
+	}
+
+	validCount := countValidRewardSubmissions(subs, rule.MinCorrectRequired)
+	remaining := rule.Threshold - validCount
+	if remaining < 0 {
+		remaining = 0
+	}
+
+	progress := &LabClassTaskRewardProgress{
+		Enabled:       flags.TeacherRewardCouponEnabled && rule.Enabled,
+		Threshold:     rule.Threshold,
+		ValidCount:    validCount,
+		Remaining:     remaining,
+		Unlocked:      alreadyIssued,
+		DisplayTitle:  rule.RenderDisplayTitle(),
+		DisplayDesc:   rule.DisplayDesc,
+		CouponSummary: FormatLabCouponSummary(rule.CouponType, rule.CouponValue, rule.MinAmount),
+		ShopCTAURL:    rule.ShopCTAURL,
+	}
+
+	if alreadyIssued {
+		progress.CouponCode = task.RewardCouponCode
+		progress.Remaining = 0
+		if task.RewardIssuedAt != nil {
+			progress.IssuedAt = task.RewardIssuedAt.UTC().Format(time.RFC3339)
+		}
+		if snap := task.RewardSnapshotJSON; len(snap) > 0 {
+			if exp, ok := snap["expires_at"].(string); ok && exp != "" {
+				progress.ExpiresAt = exp
+			}
+			if sum, ok := snap["coupon_summary"].(string); ok && sum != "" {
+				progress.CouponSummary = sum
+			}
+			if cta, ok := snap["shop_cta_url"].(string); ok && cta != "" {
+				progress.ShopCTAURL = cta
+			}
+		}
+	} else if validCount >= rule.Threshold && rule.DailyIssueLimit > 0 {
+		now := s.now().UTC()
+		dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+		if todayCount, err := s.repo.CountRewardIssuedSince(dayStart); err == nil && todayCount >= int64(rule.DailyIssueLimit) {
+			progress.DailyCapHit = true
+		}
+	}
+	return progress
+}
+
+func countValidRewardSubmissions(subs []models.LabClassTaskSubmission, minCorrect int) int {
+	valid := 0
+	for _, sub := range subs {
+		if sub.CorrectCount >= minCorrect {
+			valid++
+		}
+	}
+	return valid
 }
 
 func aggregateClassTaskSubmissions(subs []models.LabClassTaskSubmission) (LabClassTaskReportSummary, []LabClassTaskSeatItem, []LabClassTaskQuestionStat) {

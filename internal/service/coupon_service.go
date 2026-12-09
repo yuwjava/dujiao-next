@@ -161,7 +161,18 @@ func matchesCouponMemberLevel(coupon *models.Coupon, memberLevelID uint) bool {
 }
 
 func (s *CouponService) resolveEligibleSubtotal(coupon *models.Coupon, items []models.OrderItem) (models.Money, error) {
-	if strings.ToLower(strings.TrimSpace(coupon.ScopeType)) != constants.ScopeTypeProduct {
+	scopeType := strings.ToLower(strings.TrimSpace(coupon.ScopeType))
+	if scopeType == constants.ScopeTypeAll {
+		eligible := decimal.Zero
+		for _, item := range items {
+			eligible = eligible.Add(item.TotalPrice.Decimal)
+		}
+		if eligible.IsZero() {
+			return models.Money{}, ErrCouponScopeInvalid
+		}
+		return models.NewMoneyFromDecimal(eligible), nil
+	}
+	if scopeType != constants.ScopeTypeProduct {
 		return models.Money{}, ErrCouponScopeInvalid
 	}
 

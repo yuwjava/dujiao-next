@@ -15,11 +15,14 @@ type LabClassTask struct {
 	LessonID       string    `gorm:"index;size:64;not null" json:"lesson_id"`
 	LessonTitle    string    `gorm:"size:128;not null;default:''" json:"lesson_title"`
 	ClassLabel     string    `gorm:"size:64;not null;default:''" json:"class_label"`
-	TeacherUserID  *uint     `gorm:"index" json:"teacher_user_id,omitempty"` // 预留：后续对接商城教师课件积分
-	ExpiresAt      time.Time `gorm:"index;not null" json:"expires_at"`
-	Status         string    `gorm:"size:16;not null;default:'active';index" json:"status"` // active | closed
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	TeacherUserID      *uint      `gorm:"index" json:"teacher_user_id,omitempty"` // 预留：后续对接商城教师课件积分
+	ExpiresAt          time.Time  `gorm:"index;not null" json:"expires_at"`
+	Status             string     `gorm:"size:16;not null;default:'active';index" json:"status"` // active | closed
+	RewardCouponCode   string     `gorm:"size:32;not null;default:'';index" json:"reward_coupon_code,omitempty"`
+	RewardIssuedAt     *time.Time `gorm:"index" json:"reward_issued_at,omitempty"`
+	RewardSnapshotJSON JSON       `gorm:"type:json" json:"reward_snapshot,omitempty"`
+	CreatedAt          time.Time  `json:"created_at"`
+	UpdatedAt          time.Time  `json:"updated_at"`
 }
 
 // TableName 指定表名

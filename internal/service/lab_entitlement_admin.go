@@ -22,6 +22,8 @@ type AdminLabEntitlementItem struct {
 	Email            string           `json:"email"`
 	PlanSlug         string           `json:"plan_slug"`
 	PlanTitle        string           `json:"plan_title"`
+	LicenseType      string           `json:"license_type"`
+	SchoolName       string           `json:"school_name"`
 	Scope            models.JSON      `json:"scope"`
 	ExpiresAt        string           `json:"expires_at,omitempty"`
 	IsPermanent      bool             `json:"is_permanent"`
@@ -51,6 +53,8 @@ type AdminLabPlanRuleStatus struct {
 // AdminManualGrantLabInput 后台手动发码输入
 type AdminManualGrantLabInput struct {
 	PlanSlug       string      `json:"plan_slug"`
+	LicenseType    string      `json:"license_type"` // family | school
+	SchoolName     string      `json:"school_name"`
 	Email          string      `json:"email"`
 	ValidityMode   string      `json:"validity_mode"` // ""(沿用套餐) | permanent | fixed_date | duration_days
 	FixedExpiresAt string      `json:"fixed_expires_at"`
@@ -64,6 +68,8 @@ type AdminManualGrantLabInput struct {
 // AdminUpdateLabEntitlementInput 后台修改单条激活码输入
 type AdminUpdateLabEntitlementInput struct {
 	Status         *string     `json:"status"`
+	LicenseType    *string     `json:"license_type"`
+	SchoolName     *string     `json:"school_name"`
 	SetPermanent   *bool       `json:"set_permanent"`
 	ExpiresAt      *string     `json:"expires_at"`  // YYYY-MM-DD 或 RFC3339
 	ExtendDays     *int        `json:"extend_days"` // 在当前有效期（已过期则从现在起）上顺延 N 天
@@ -133,15 +139,32 @@ func (s *LabEntitlementService) AdminManualGrant(input AdminManualGrantLabInput)
 		expiresAt = customRule.resolveExpiresAt(now)
 	}
 
+	licenseType := strings.ToLower(strings.TrimSpace(input.LicenseType))
+	if licenseType != models.LabEntitlementLicenseSchool {
+		licenseType = models.LabEntitlementLicenseFamily
+	}
+	schoolName := strings.TrimSpace(input.SchoolName)
+	if len(schoolName) > 120 {
+		schoolName = schoolName[:120]
+	}
+
+	maxAllowedDevices := 20
+	if licenseType == models.LabEntitlementLicenseSchool {
+		maxAllowedDevices = 500
+	}
 	maxDevices := input.MaxDevices
 	if maxDevices <= 0 {
-		maxDevices = rule.MaxDevices
+		if licenseType == models.LabEntitlementLicenseSchool {
+			maxDevices = 100
+		} else {
+			maxDevices = rule.MaxDevices
+		}
 	}
 	if maxDevices <= 0 {
 		maxDevices = LabDefaultMaxDevices
 	}
-	if maxDevices > 20 {
-		maxDevices = 20
+	if maxDevices > maxAllowedDevices {
+		maxDevices = maxAllowedDevices
 	}
 
 	scope := cloneJSON(rule.Scope)
@@ -160,6 +183,8 @@ func (s *LabEntitlementService) AdminManualGrant(input AdminManualGrantLabInput)
 		OrderNo:          "",
 		Email:            email,
 		PlanSlug:         planSlug,
+		LicenseType:      licenseType,
+		SchoolName:       schoolName,
 		ScopeJSON:        scope,
 		ExpiresAt:        expiresAt,
 		MaxDevices:       maxDevices,
@@ -238,9 +263,30 @@ func (s *LabEntitlementService) AdminUpdateEntitlement(id uint, input AdminUpdat
 		}
 	}
 
+	if input.LicenseType != nil {
+		lt := strings.ToLower(strings.TrimSpace(*input.LicenseType))
+		if lt != models.LabEntitlementLicenseFamily && lt != models.LabEntitlementLicenseSchool {
+			return nil, ErrLabEntitlementInvalid
+		}
+		updates["license_type"] = lt
+		ent.LicenseType = lt
+	}
+	if input.SchoolName != nil {
+		sn := strings.TrimSpace(*input.SchoolName)
+		if len(sn) > 120 {
+			sn = sn[:120]
+		}
+		updates["school_name"] = sn
+		ent.SchoolName = sn
+	}
+
 	if input.MaxDevices != nil {
+		maxCap := 20
+		if strings.ToLower(strings.TrimSpace(ent.LicenseType)) == models.LabEntitlementLicenseSchool {
+			maxCap = 500
+		}
 		md := *input.MaxDevices
-		if md < 1 || md > 20 {
+		if md < 1 || md > maxCap {
 			return nil, ErrLabEntitlementInvalid
 		}
 		updates["max_devices"] = md
@@ -425,6 +471,10 @@ func (s *LabEntitlementService) toAdminEntitlementItem(row *models.LabEntitlemen
 			source = models.LabEntitlementSourceManual
 		}
 	}
+	licenseType := strings.ToLower(strings.TrimSpace(row.LicenseType))
+	if licenseType == "" {
+		licenseType = models.LabEntitlementLicenseFamily
+	}
 	return AdminLabEntitlementItem{
 		ID:               row.ID,
 		Code:             row.Code,
@@ -433,6 +483,8 @@ func (s *LabEntitlementService) toAdminEntitlementItem(row *models.LabEntitlemen
 		Email:            row.Email,
 		PlanSlug:         row.PlanSlug,
 		PlanTitle:        planTitle,
+		LicenseType:      licenseType,
+		SchoolName:       strings.TrimSpace(row.SchoolName),
 		Scope:            row.ScopeJSON,
 		ExpiresAt:        formatLabExpiresAt(row.ExpiresAt),
 		IsPermanent:      row.ExpiresAt == nil,

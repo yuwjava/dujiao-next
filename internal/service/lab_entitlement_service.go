@@ -268,12 +268,13 @@ type LabPublicPlanDTO struct {
 	Scope         models.JSON `json:"scope,omitempty"`
 }
 
-// LabPublicConfigDTO 公开配置返回（单/多档套餐 + 游客支付渠道 + 验证码开关）
+// LabPublicConfigDTO 公开配置返回（单/多档套餐 + 游客支付渠道 + 验证码开关 + 功能灰度总控）
 type LabPublicConfigDTO struct {
 	Plan            LabPublicPlanDTO         `json:"plan"`
 	Plans           []LabPublicPlanDTO       `json:"plans"`
 	PaymentChannels []map[string]interface{} `json:"payment_channels"`
 	Captcha         interface{}              `json:"captcha,omitempty"`
+	FeatureFlags    LabFeatureFlags          `json:"feature_flags"`
 }
 
 // LabRedeemInput 激活或找回权益输入
@@ -290,15 +291,17 @@ type LabRedeemInput struct {
 
 // LabEntitlementResp 权益激活与状态返回
 type LabEntitlementResp struct {
-	Active    bool        `json:"active"`
-	LabToken  string      `json:"lab_token,omitempty"`
-	Code      string      `json:"code,omitempty"`
-	PlanSlug  string      `json:"plan_slug,omitempty"`
-	ExpiresAt string      `json:"expires_at,omitempty"` // 空串表示永久有效
-	Permanent bool        `json:"permanent,omitempty"`
-	Scope     models.JSON `json:"scope,omitempty"`
-	PDFURL    string      `json:"pdf_url,omitempty"`
-	Progress  models.JSON `json:"progress,omitempty"`
+	Active      bool        `json:"active"`
+	LabToken    string      `json:"lab_token,omitempty"`
+	Code        string      `json:"code,omitempty"`
+	PlanSlug    string      `json:"plan_slug,omitempty"`
+	LicenseType string      `json:"license_type,omitempty"`
+	SchoolName  string      `json:"school_name,omitempty"`
+	ExpiresAt   string      `json:"expires_at,omitempty"` // 空串表示永久有效
+	Permanent   bool        `json:"permanent,omitempty"`
+	Scope       models.JSON `json:"scope,omitempty"`
+	PDFURL      string      `json:"pdf_url,omitempty"`
+	Progress    models.JSON `json:"progress,omitempty"`
 }
 
 // LabEntitlementServiceOptions 构造参数
@@ -536,6 +539,7 @@ func (s *LabEntitlementService) GetPublicConfig() (*LabPublicConfigDTO, error) {
 		Plans:           availablePlans,
 		PaymentChannels: channels,
 		Captcha:         captchaSetting,
+		FeatureFlags:    LoadLabFeatureFlagsFromSetting(s.settingService),
 	}, nil
 }
 
@@ -894,6 +898,16 @@ func (s *LabEntitlementService) activateEntitlementForDevice(ent *models.LabEnti
 	if isLabEntitlementExpired(ent, now) {
 		return nil, ErrLabEntitlementExpired
 	}
+	licenseType := strings.ToLower(strings.TrimSpace(ent.LicenseType))
+	if licenseType == "" {
+		licenseType = models.LabEntitlementLicenseFamily
+	}
+	if licenseType == models.LabEntitlementLicenseSchool {
+		flags := LoadLabFeatureFlagsFromSetting(s.settingService)
+		if !flags.SchoolLicenseEnabled {
+			return nil, ErrLabFeatureDisabled
+		}
+	}
 
 	maxDevices := ent.MaxDevices
 	if maxDevices <= 0 {
@@ -930,15 +944,17 @@ func (s *LabEntitlementService) activateEntitlementForDevice(ent *models.LabEnti
 	}
 
 	return &LabEntitlementResp{
-		Active:    true,
-		LabToken:  token,
-		Code:      ent.Code,
-		PlanSlug:  ent.PlanSlug,
-		ExpiresAt: formatLabExpiresAt(ent.ExpiresAt),
-		Permanent: ent.ExpiresAt == nil,
-		Scope:     ent.ScopeJSON,
-		PDFURL:    s.pdfURL,
-		Progress:  ent.ProgressJSON,
+		Active:      true,
+		LabToken:    token,
+		Code:        ent.Code,
+		PlanSlug:    ent.PlanSlug,
+		LicenseType: licenseType,
+		SchoolName:  strings.TrimSpace(ent.SchoolName),
+		ExpiresAt:   formatLabExpiresAt(ent.ExpiresAt),
+		Permanent:   ent.ExpiresAt == nil,
+		Scope:       ent.ScopeJSON,
+		PDFURL:      s.pdfURL,
+		Progress:    ent.ProgressJSON,
 	}, nil
 }
 
@@ -948,15 +964,27 @@ func (s *LabEntitlementService) GetStatus(token string) (*LabEntitlementResp, er
 	if err != nil {
 		return &LabEntitlementResp{Active: false}, nil
 	}
+	licenseType := strings.ToLower(strings.TrimSpace(ent.LicenseType))
+	if licenseType == "" {
+		licenseType = models.LabEntitlementLicenseFamily
+	}
+	if licenseType == models.LabEntitlementLicenseSchool {
+		flags := LoadLabFeatureFlagsFromSetting(s.settingService)
+		if !flags.SchoolLicenseEnabled {
+			return &LabEntitlementResp{Active: false}, nil
+		}
+	}
 	return &LabEntitlementResp{
-		Active:    true,
-		Code:      ent.Code,
-		PlanSlug:  ent.PlanSlug,
-		ExpiresAt: formatLabExpiresAt(ent.ExpiresAt),
-		Permanent: ent.ExpiresAt == nil,
-		Scope:     ent.ScopeJSON,
-		PDFURL:    s.pdfURL,
-		Progress:  ent.ProgressJSON,
+		Active:      true,
+		Code:        ent.Code,
+		PlanSlug:    ent.PlanSlug,
+		LicenseType: licenseType,
+		SchoolName:  strings.TrimSpace(ent.SchoolName),
+		ExpiresAt:   formatLabExpiresAt(ent.ExpiresAt),
+		Permanent:   ent.ExpiresAt == nil,
+		Scope:       ent.ScopeJSON,
+		PDFURL:      s.pdfURL,
+		Progress:    ent.ProgressJSON,
 	}, nil
 }
 

@@ -12,6 +12,10 @@ const (
 
 	LabEntitlementSourceOrder  = "order"
 	LabEntitlementSourceManual = "manual"
+	LabEntitlementSourceKit    = "kit"
+
+	LabEntitlementLicenseFamily = "family"
+	LabEntitlementLicenseSchool = "school"
 )
 
 // LabEntitlement 小备科学实验室会员权益表
@@ -22,6 +26,8 @@ type LabEntitlement struct {
 	OrderNo          string         `gorm:"index;size:64;default:''" json:"order_no"`
 	Email            string         `gorm:"index;size:128;default:''" json:"email"`
 	PlanSlug         string         `gorm:"size:64;not null" json:"plan_slug"`
+	LicenseType      string         `gorm:"size:20;not null;default:'family'" json:"license_type"`
+	SchoolName       string         `gorm:"index;size:128;default:''" json:"school_name"`
 	ScopeJSON        JSON           `gorm:"type:json;not null" json:"scope"`
 	ExpiresAt        *time.Time     `gorm:"index" json:"expires_at,omitempty"`
 	MaxDevices       int            `gorm:"not null;default:3" json:"max_devices"`

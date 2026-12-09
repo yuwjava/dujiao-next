@@ -369,18 +369,23 @@ func applyCouponDiscountToItems(plans []childOrderPlan, coupon *models.Coupon, d
 		return nil
 	}
 	scopeType := strings.ToLower(strings.TrimSpace(coupon.ScopeType))
-	if scopeType != constants.ScopeTypeProduct {
-		return ErrCouponScopeInvalid
-	}
-	ids, err := decodeScopeIDs(coupon.ScopeRefIDs)
-	if err != nil {
+	var ids map[uint]struct{}
+	if scopeType == constants.ScopeTypeProduct {
+		var err error
+		ids, err = decodeScopeIDs(coupon.ScopeRefIDs)
+		if err != nil {
+			return ErrCouponScopeInvalid
+		}
+	} else if scopeType != constants.ScopeTypeAll {
 		return ErrCouponScopeInvalid
 	}
 	eligibleIndexes := make([]int, 0, len(plans))
 	eligibleTotal := decimal.Zero
 	for i := range plans {
-		if _, ok := ids[plans[i].Item.ProductID]; !ok {
-			continue
+		if scopeType == constants.ScopeTypeProduct {
+			if _, ok := ids[plans[i].Item.ProductID]; !ok {
+				continue
+			}
 		}
 		eligibleIndexes = append(eligibleIndexes, i)
 		eligibleTotal = eligibleTotal.Add(plans[i].TotalAmount)

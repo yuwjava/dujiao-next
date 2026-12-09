@@ -155,6 +155,8 @@ func AutoMigrate() error {
 		&LabEntitlement{},
 		&LabClassTask{},
 		&LabClassTaskSubmission{},
+		&LabPhysicalKitBatch{},
+		&LabPhysicalKitCode{},
 	); err != nil {
 		return err
 	}

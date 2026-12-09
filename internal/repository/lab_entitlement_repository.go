@@ -209,7 +209,7 @@ func (r *GormLabEntitlementRepository) ListAdmin(filter LabEntitlementListFilter
 	query := r.db.Model(&models.LabEntitlement{})
 	if kw := strings.TrimSpace(filter.Keyword); kw != "" {
 		like := "%" + strings.ToLower(kw) + "%"
-		query = query.Where("LOWER(code) LIKE ? OR LOWER(order_no) LIKE ? OR LOWER(email) LIKE ? OR LOWER(note) LIKE ?", like, like, like, like)
+		query = query.Where("LOWER(code) LIKE ? OR LOWER(order_no) LIKE ? OR LOWER(email) LIKE ? OR LOWER(note) LIKE ? OR LOWER(school_name) LIKE ?", like, like, like, like, like)
 	}
 	if slug := strings.TrimSpace(filter.PlanSlug); slug != "" {
 		query = query.Where("plan_slug = ?", slug)

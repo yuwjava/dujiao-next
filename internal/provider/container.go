@@ -63,6 +63,7 @@ type Container struct {
 	MediaRepo              repository.MediaRepository
 	LabEntitlementRepo     repository.LabEntitlementRepository
 	LabClassTaskRepo       repository.LabClassTaskRepository
+	LabPhysicalKitRepo     repository.LabPhysicalKitRepository
 
 	// Services
 	AuthzService              *authz.Service
@@ -112,6 +113,7 @@ type Container struct {
 	ComplianceService         *service.ComplianceService
 	LabEntitlementService     *service.LabEntitlementService
 	LabClassTaskService       *service.LabClassTaskService
+	LabPhysicalKitService     *service.LabPhysicalKitService
 
 	// 支付网关 Provider 注册表(P1.2 Phase 1 引入,pilot 阶段仅注册 stripe + paypal)
 	PaymentProviderRegistry *paymentprovider.Registry
@@ -213,6 +215,7 @@ func (c *Container) initRepositories() {
 	c.MediaRepo = repository.NewMediaRepository(db)
 	c.LabEntitlementRepo = repository.NewLabEntitlementRepository(db)
 	c.LabClassTaskRepo = repository.NewLabClassTaskRepository(db)
+	c.LabPhysicalKitRepo = repository.NewLabPhysicalKitRepository(db)
 }
 
 func (c *Container) initServices() {
@@ -383,4 +386,11 @@ func (c *Container) initServices() {
 	})
 	c.PaymentService.SetLabEntitlementService(c.LabEntitlementService)
 	c.LabClassTaskService = service.NewLabClassTaskService(c.LabClassTaskRepo)
+	c.LabClassTaskService.SetRewardDeps(c.SettingService, c.CouponRepo)
+	c.LabPhysicalKitService = service.NewLabPhysicalKitService(
+		c.LabPhysicalKitRepo,
+		c.LabEntitlementRepo,
+		c.LabEntitlementService,
+		c.SettingService,
+	)
 }

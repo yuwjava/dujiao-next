@@ -141,6 +141,7 @@ func SetupRouter(cfg *config.Config, c *provider.Container) *gin.Engine {
 			{
 				labPublic.GET("/config", publicHandler.GetLabConfig)
 				labPublic.POST("/entitlement/redeem", RateLimitMiddleware(redisClient, labRedeemRule, KeyByIP), publicHandler.RedeemLabEntitlement)
+				labPublic.POST("/kit/redeem", RateLimitMiddleware(redisClient, labRedeemRule, KeyByIP), publicHandler.RedeemLabPhysicalKit)
 				labPublic.POST("/entitlement/recover-wechat", RateLimitMiddleware(redisClient, labRedeemRule, KeyByIP), publicHandler.RecoverLabByWechat)
 				labPublic.POST("/entitlement/resend-email", RateLimitMiddleware(redisClient, labResendRule, KeyByIPAndJSONField("email")), publicHandler.ResendLabActivationEmail)
 				labPublic.GET("/entitlement/status", publicHandler.GetLabEntitlementStatus)
@@ -150,6 +151,7 @@ func SetupRouter(cfg *config.Config, c *provider.Container) *gin.Engine {
 				labPublic.GET("/tasks/:code", publicHandler.GetLabClassTaskStatus)
 				labPublic.POST("/tasks/:code/submit", RateLimitMiddleware(redisClient, labTaskSubmitRule, KeyByIP), publicHandler.SubmitLabClassTaskResult)
 				labPublic.GET("/tasks/:code/report", publicHandler.GetLabClassTaskReport)
+				labPublic.GET("/tasks/:code/export.csv", publicHandler.ExportLabClassTaskCSV)
 			}
 		}
 
@@ -580,6 +582,16 @@ func SetupRouter(cfg *config.Config, c *provider.Container) *gin.Engine {
 				authorized.GET("/lab-entitlements/plans", adminHandler.GetLabPlanRules)
 				authorized.PUT("/lab-entitlements/plans", adminHandler.UpdateLabPlanRules)
 				authorized.GET("/lab-entitlements/class-tasks", adminHandler.GetLabClassTasks)
+				authorized.GET("/lab-entitlements/feature-flags", adminHandler.GetLabFeatureFlags)
+				authorized.PUT("/lab-entitlements/feature-flags", adminHandler.UpdateLabFeatureFlags)
+				authorized.GET("/lab-entitlements/teacher-reward-rule", adminHandler.GetLabTeacherRewardRule)
+				authorized.PUT("/lab-entitlements/teacher-reward-rule", adminHandler.UpdateLabTeacherRewardRule)
+				authorized.GET("/lab-entitlements/teacher-annual-pass", adminHandler.GetLabTeacherAnnualPassConfig)
+				authorized.PUT("/lab-entitlements/teacher-annual-pass", adminHandler.UpdateLabTeacherAnnualPassConfig)
+				authorized.GET("/lab-entitlements/kit-batches", adminHandler.GetLabPhysicalKitBatches)
+				authorized.POST("/lab-entitlements/kit-batches", adminHandler.CreateLabPhysicalKitBatch)
+				authorized.GET("/lab-entitlements/kit-batches/:id/export.csv", adminHandler.ExportLabPhysicalKitBatchCSV)
+				authorized.POST("/lab-entitlements/kit-batches/:id/void", adminHandler.VoidLabPhysicalKitBatch)
 			}
 		}
 	}

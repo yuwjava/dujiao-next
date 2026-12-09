@@ -214,7 +214,56 @@ func respondLabEntitlementError(c *gin.Context, err error, fallbackMsg string) {
 		shared.RespondErrorWithMsg(c, response.CodeBadRequest, "该会员激活码已过期", nil)
 	case errors.Is(err, service.ErrLabEntitlementRevoked):
 		shared.RespondErrorWithMsg(c, response.CodeForbidden, "该会员权益已被停用，请联系客服处理", nil)
+	case errors.Is(err, service.ErrLabFeatureDisabled):
+		shared.RespondErrorWithMsg(c, response.CodeForbidden, "该授权入口暂未开放", nil)
 	default:
 		shared.RespondErrorWithMsg(c, response.CodeInternal, fallbackMsg, err)
 	}
+}
+
+// LabPhysicalKitRedeemRequest 实体实验盒一物一码扫码核销请求
+type LabPhysicalKitRedeemRequest struct {
+	Code     string `json:"code" binding:"required"`
+	DeviceID string `json:"device_id" binding:"required"`
+	WxOpenID string `json:"wx_openid"`
+	WxTS     string `json:"wx_ts"`
+	WxSig    string `json:"wx_sig"`
+}
+
+// RedeemLabPhysicalKit 实体同步实验盒一物一码激活会员（受 physical_kit_redeem_enabled 总控开关约束）
+func (h *Handler) RedeemLabPhysicalKit(c *gin.Context) {
+	if h.LabPhysicalKitService == nil {
+		shared.RespondErrorWithMsg(c, response.CodeInternal, "实体实验盒核销服务未初始化", nil)
+		return
+	}
+	var req LabPhysicalKitRedeemRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		shared.RespondBindError(c, err)
+		return
+	}
+	resp, err := h.LabPhysicalKitService.RedeemKitCode(service.RedeemLabPhysicalKitInput{
+		Code:     strings.TrimSpace(req.Code),
+		DeviceID: strings.TrimSpace(req.DeviceID),
+		WxOpenID: strings.TrimSpace(req.WxOpenID),
+		WxTS:     strings.TrimSpace(req.WxTS),
+		WxSig:    strings.TrimSpace(req.WxSig),
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, service.ErrLabFeatureDisabled):
+			shared.RespondErrorWithMsg(c, response.CodeForbidden, "实体实验盒核销入口暂未开放", nil)
+		case errors.Is(err, service.ErrLabKitInvalid):
+			shared.RespondErrorWithMsg(c, response.CodeBadRequest, "核销码或设备参数无效", nil)
+		case errors.Is(err, service.ErrLabKitCodeNotFound):
+			shared.RespondErrorWithMsg(c, response.CodeNotFound, "未找到该实验盒核销码，请检查是否输入有误", nil)
+		case errors.Is(err, service.ErrLabKitCodeAlreadyUsed):
+			shared.RespondErrorWithMsg(c, response.CodeBadRequest, "该实验盒核销码已被激活使用", nil)
+		case errors.Is(err, service.ErrLabKitCodeVoid):
+			shared.RespondErrorWithMsg(c, response.CodeForbidden, "该批次实验盒核销码已作废", nil)
+		default:
+			shared.RespondErrorWithMsg(c, response.CodeInternal, "核销实验盒激活码失败，请稍后重试", err)
+		}
+		return
+	}
+	response.Success(c, resp)
 }

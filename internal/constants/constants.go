@@ -225,6 +225,7 @@ const (
 // 适用范围常量
 const (
 	ScopeTypeProduct = "product"
+	ScopeTypeAll     = "all"
 )
 
 // 用户状态常量

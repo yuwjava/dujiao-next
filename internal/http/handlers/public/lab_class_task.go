@@ -2,6 +2,8 @@ package public
 
 import (
 	"errors"
+	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/dujiao-next/internal/http/handlers/shared"
@@ -139,4 +141,34 @@ func (h *Handler) GetLabClassTaskReport(c *gin.Context) {
 		return
 	}
 	response.Success(c, resp)
+}
+
+// ExportLabClassTaskCSV 教师省心年卡能力：导出班级学情评价 CSV（功能关闭时返回 403）
+func (h *Handler) ExportLabClassTaskCSV(c *gin.Context) {
+	if h.LabClassTaskService == nil {
+		shared.RespondErrorWithMsg(c, response.CodeInternal, "班级任务服务未初始化", nil)
+		return
+	}
+	code := strings.TrimSpace(c.Param("code"))
+	teacherKey := strings.TrimSpace(c.Query("key"))
+	if teacherKey == "" {
+		teacherKey = strings.TrimSpace(c.GetHeader("X-Teacher-Key"))
+	}
+
+	csvBytes, filename, err := h.LabClassTaskService.ExportTaskReportCSV(code, teacherKey)
+	if err != nil {
+		switch {
+		case errors.Is(err, service.ErrLabFeatureDisabled):
+			shared.RespondErrorWithMsg(c, response.CodeForbidden, "教师年卡报表导出功能暂未开启", nil)
+		case errors.Is(err, service.ErrLabClassTaskNotFound):
+			shared.RespondErrorWithMsg(c, response.CodeNotFound, "未找到该班级任务码", nil)
+		case errors.Is(err, service.ErrLabClassTaskUnauthorized):
+			shared.RespondErrorWithMsg(c, response.CodeForbidden, "查看密钥无效，无法导出班级学情表", nil)
+		default:
+			shared.RespondErrorWithMsg(c, response.CodeInternal, "导出班级学情 CSV 失败", err)
+		}
+		return
+	}
+	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
+	c.Data(http.StatusOK, "text/csv; charset=utf-8", csvBytes)
 }

@@ -2,6 +2,8 @@ package admin
 
 import (
 	"errors"
+	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 
@@ -187,4 +189,153 @@ func (h *Handler) UpdateLabPlanRules(c *gin.Context) {
 		return
 	}
 	response.Success(c, gin.H{"rules": rules})
+}
+
+// GetLabFeatureFlags 读取实验室全局商业功能灰度总控开关
+func (h *Handler) GetLabFeatureFlags(c *gin.Context) {
+	flags := service.LoadLabFeatureFlagsFromSetting(h.SettingService)
+	response.Success(c, flags)
+}
+
+// UpdateLabFeatureFlags 更新实验室全局商业功能灰度总控开关
+func (h *Handler) UpdateLabFeatureFlags(c *gin.Context) {
+	var req service.LabFeatureFlags
+	if err := c.ShouldBindJSON(&req); err != nil {
+		shared.RespondBindError(c, err)
+		return
+	}
+	saved, err := service.SaveLabFeatureFlagsToSetting(h.SettingService, req)
+	if err != nil {
+		shared.RespondErrorWithMsg(c, response.CodeInternal, "保存功能灰度开关失败", err)
+		return
+	}
+	response.Success(c, saved)
+}
+
+// GetLabTeacherRewardRule 读取教师 72h 班级任务码发券规则（全参数可配置）
+func (h *Handler) GetLabTeacherRewardRule(c *gin.Context) {
+	rule := service.LoadLabTeacherRewardRuleFromSetting(h.SettingService)
+	response.Success(c, rule)
+}
+
+// UpdateLabTeacherRewardRule 保存教师 72h 班级任务码发券规则
+func (h *Handler) UpdateLabTeacherRewardRule(c *gin.Context) {
+	var req service.LabTeacherRewardRule
+	if err := c.ShouldBindJSON(&req); err != nil {
+		shared.RespondBindError(c, err)
+		return
+	}
+	saved, err := service.SaveLabTeacherRewardRuleToSetting(h.SettingService, req)
+	if err != nil {
+		shared.RespondErrorWithMsg(c, response.CodeInternal, "保存教师发券规则失败", err)
+		return
+	}
+	response.Success(c, saved)
+}
+
+// GetLabTeacherAnnualPassConfig 读取教师省心年卡预埋配置
+func (h *Handler) GetLabTeacherAnnualPassConfig(c *gin.Context) {
+	cfg := service.LoadLabTeacherAnnualPassConfigFromSetting(h.SettingService)
+	response.Success(c, cfg)
+}
+
+// UpdateLabTeacherAnnualPassConfig 更新教师省心年卡预埋配置
+func (h *Handler) UpdateLabTeacherAnnualPassConfig(c *gin.Context) {
+	var req service.LabTeacherAnnualPassConfig
+	if err := c.ShouldBindJSON(&req); err != nil {
+		shared.RespondBindError(c, err)
+		return
+	}
+	saved, err := service.SaveLabTeacherAnnualPassConfigToSetting(h.SettingService, req)
+	if err != nil {
+		shared.RespondErrorWithMsg(c, response.CodeInternal, "保存教师年卡配置失败", err)
+		return
+	}
+	response.Success(c, saved)
+}
+
+// GetLabPhysicalKitBatches 管理端分页查看实体实验盒一物一码批次
+func (h *Handler) GetLabPhysicalKitBatches(c *gin.Context) {
+	if h.LabPhysicalKitService == nil {
+		shared.RespondErrorWithMsg(c, response.CodeInternal, "实体实验盒服务未初始化", nil)
+		return
+	}
+	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
+	page, pageSize = shared.NormalizePagination(page, pageSize)
+	items, total, err := h.LabPhysicalKitService.AdminListBatches(page, pageSize)
+	if err != nil {
+		shared.RespondErrorWithMsg(c, response.CodeInternal, "查询实验盒制码批次失败", err)
+		return
+	}
+	response.SuccessWithPage(c, items, response.BuildPagination(page, pageSize, total))
+}
+
+// CreateLabPhysicalKitBatch 管理端批量生成实体实验盒一物一码
+func (h *Handler) CreateLabPhysicalKitBatch(c *gin.Context) {
+	if h.LabPhysicalKitService == nil {
+		shared.RespondErrorWithMsg(c, response.CodeInternal, "实体实验盒服务未初始化", nil)
+		return
+	}
+	var req service.AdminCreateKitBatchInput
+	if err := c.ShouldBindJSON(&req); err != nil {
+		shared.RespondBindError(c, err)
+		return
+	}
+	item, err := h.LabPhysicalKitService.AdminCreateBatch(req)
+	if err != nil {
+		if errors.Is(err, service.ErrLabKitInvalid) {
+			shared.RespondErrorWithMsg(c, response.CodeBadRequest, "批次参数无效：请填写标题，数量 1~5000，有效天数 30~3650", nil)
+			return
+		}
+		shared.RespondErrorWithMsg(c, response.CodeInternal, "批量生成实验盒一物一码失败", err)
+		return
+	}
+	response.Success(c, item)
+}
+
+// ExportLabPhysicalKitBatchCSV 导出工厂印刷用一物一码 CSV（UTF-8 BOM + 扫码链接）
+func (h *Handler) ExportLabPhysicalKitBatchCSV(c *gin.Context) {
+	if h.LabPhysicalKitService == nil {
+		shared.RespondErrorWithMsg(c, response.CodeInternal, "实体实验盒服务未初始化", nil)
+		return
+	}
+	id, err := strconv.ParseUint(strings.TrimSpace(c.Param("id")), 10, 64)
+	if err != nil || id == 0 {
+		shared.RespondErrorWithMsg(c, response.CodeBadRequest, "无效的批次 ID", nil)
+		return
+	}
+	csvBytes, filename, err := h.LabPhysicalKitService.AdminExportBatchCSV(uint(id))
+	if err != nil {
+		if errors.Is(err, service.ErrLabKitBatchNotFound) {
+			shared.RespondErrorWithMsg(c, response.CodeNotFound, "实验盒批次不存在", nil)
+			return
+		}
+		shared.RespondErrorWithMsg(c, response.CodeInternal, "导出实验盒核销码 CSV 失败", err)
+		return
+	}
+	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
+	c.Data(http.StatusOK, "text/csv; charset=utf-8", csvBytes)
+}
+
+// VoidLabPhysicalKitBatch 作废指定批次内所有未核销盒码
+func (h *Handler) VoidLabPhysicalKitBatch(c *gin.Context) {
+	if h.LabPhysicalKitService == nil {
+		shared.RespondErrorWithMsg(c, response.CodeInternal, "实体实验盒服务未初始化", nil)
+		return
+	}
+	id, err := strconv.ParseUint(strings.TrimSpace(c.Param("id")), 10, 64)
+	if err != nil || id == 0 {
+		shared.RespondErrorWithMsg(c, response.CodeBadRequest, "无效的批次 ID", nil)
+		return
+	}
+	if err := h.LabPhysicalKitService.AdminVoidBatch(uint(id)); err != nil {
+		if errors.Is(err, service.ErrLabKitBatchNotFound) {
+			shared.RespondErrorWithMsg(c, response.CodeNotFound, "实验盒批次不存在", nil)
+			return
+		}
+		shared.RespondErrorWithMsg(c, response.CodeInternal, "作废实验盒批次失败", err)
+		return
+	}
+	response.Success(c, gin.H{"voided": true})
 }

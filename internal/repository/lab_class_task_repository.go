@@ -28,6 +28,8 @@ type LabClassTaskRepository interface {
 	CountSubmissionsByTaskID(taskID uint) (int64, error)
 	ListTasksAdmin(filter LabClassTaskListFilter, now time.Time) ([]models.LabClassTask, int64, error)
 	ListSubmissionsByTaskIDs(taskIDs []uint) ([]models.LabClassTaskSubmission, error)
+	ClaimRewardCoupon(taskID uint, couponCode string, issuedAt time.Time, snapshot models.JSON) (bool, error)
+	CountRewardIssuedSince(since time.Time) (int64, error)
 }
 
 // GormLabClassTaskRepository GORM 实现
@@ -158,4 +160,31 @@ func (r *GormLabClassTaskRepository) ListSubmissionsByTaskIDs(taskIDs []uint) ([
 		return nil, err
 	}
 	return list, nil
+}
+
+// ClaimRewardCoupon 原子绑定已生成的教师奖励优惠码（防止并发重复发券）
+func (r *GormLabClassTaskRepository) ClaimRewardCoupon(taskID uint, couponCode string, issuedAt time.Time, snapshot models.JSON) (bool, error) {
+	tx := r.db.Model(&models.LabClassTask{}).
+		Where("id = ? AND (reward_coupon_code = '' OR reward_coupon_code IS NULL)", taskID).
+		Updates(map[string]interface{}{
+			"reward_coupon_code":   couponCode,
+			"reward_issued_at":     issuedAt.UTC(),
+			"reward_snapshot_json": snapshot,
+			"updated_at":           issuedAt.UTC(),
+		})
+	if tx.Error != nil {
+		return false, tx.Error
+	}
+	return tx.RowsAffected > 0, nil
+}
+
+// CountRewardIssuedSince 统计指定时间点之后全站已发放的教师奖励券数量（防刷上限）
+func (r *GormLabClassTaskRepository) CountRewardIssuedSince(since time.Time) (int64, error) {
+	var count int64
+	if err := r.db.Model(&models.LabClassTask{}).
+		Where("reward_coupon_code <> '' AND reward_issued_at >= ?", since.UTC()).
+		Count(&count).Error; err != nil {
+		return 0, err
+	}
+	return count, nil
 }
